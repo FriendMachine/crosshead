@@ -520,8 +520,9 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]) ??
       state.sessionId ??
       buildSyntheticSessionId();
-    // A (re)started session holds none of the checkpoints a reused session id recorded.
-    resetSessionDelivery(runtimeHome, "claude-code", { sessionId });
+    // A started, cleared or forked session holds none of the checkpoints a reused session id
+    // recorded. A resumed one does: the host replays its transcript, injected context included.
+    if (pickString(payload, ["source", "payload.source"]) !== "resume") resetSessionDelivery(runtimeHome, "claude-code", { sessionId });
     await adapter.sessionStarted({
       workspaceRoot,
       workspaceId,

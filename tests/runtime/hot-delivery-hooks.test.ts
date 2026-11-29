@@ -10,7 +10,7 @@ import { writeLocalHotMemory } from "../../src/runtime/local-hot-memory";
 import { inspectWorkspaceHooks } from "../../src/runtime/workspace-hooks";
 
 // End to end through the installed hook commands and a real daemon: a checkpoint
-// reaches a session once, and again after compaction or a session start.
+// reaches a session once, and again after compaction or a new (not resumed) session start.
 const repo = path.resolve(__dirname, "../..");
 const cliFile = path.join(repo, "dist/runtime/cli.js");
 const daemonFile = path.join(repo, "dist/runtime/daemon.js");
@@ -18,7 +18,7 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe("hot checkpoint delivery through installed hooks", () => {
-  it("sends a checkpoint once per session and again after compaction or a session start, on both hosts", async () => {
+  it("sends a checkpoint once per session and again after compaction or a new session start, but not on resume, on both hosts", async () => {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "xhd-delivery-"))); dirs.push(root);
     const home = path.join(root, "runtime"), project = path.join(root, "project");
     const codexHome = path.join(root, "codex"), claudeHome = path.join(root, "claude");
@@ -57,7 +57,10 @@ describe("hot checkpoint delivery through installed hooks", () => {
         invoke(host, "PreCompact", { session_id: session, trigger: "auto" });
         expect(prompt()).toContain(requirement);
         expect(prompt()).not.toContain(requirement);
+        // A resumed session replays its transcript, so what it was given is still there.
         invoke(host, "SessionStart", { source: "resume", session_id: session });
+        expect(prompt()).not.toContain(requirement);
+        invoke(host, "SessionStart", { source: "startup", session_id: session });
         expect(prompt()).toContain(requirement);
       }
     } finally { if (readDaemonOwnershipState(paths)) await stopDetachedRuntimeDaemon(home); }
