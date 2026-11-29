@@ -19,8 +19,26 @@ Pending checkpoints have a separate durable outbox. They survive restart,
 network failure, and retry exhaustion, even when they no longer fit the recent
 context view. Each upload is at most 128 KiB; recent context retains at most 12
 checkpoints and 30,000 characters, with the existing 4,200-character prompt
-budget. The store allows 64 MiB per identity and API origin. A full or unwritable
+budget. After the newest checkpoint, the latest three explicit saves of each
+workspace (six in all, within half the character budget) are kept ahead of
+other history, so newer turns do not evict them. Devices still on an older
+client retain by recency and can drop them until they upgrade. Local-only
+profiles (no hot sync) also keep history that is still being delivered to
+sessions ahead of idle, merely recent history; synced profiles do not, so that
+every device retains the same set. The store allows 64 MiB per identity and API origin. A full or unwritable
 store fails the new capture explicitly and preserves existing pending captures.
+
+A checkpoint's evidence may carry the git state of the workspace it was
+captured in (`evidence.workspace`: HEAD, branch, uncommitted changes, and up to
+10 untracked files with content hashes; names that look private are left out), and command output may carry the
+commit it ran at. The field is optional and travels inside the opaque evidence,
+so older clients ignore it, and it counts toward the same 30,000-character
+budget. When the checkpoint is shown in a tree that differs, the prompt gets one
+warning line and marks on the affected excerpts. If HEAD has only moved forward on
+the same branch (the saved commit is an ancestor), the line just says so, without a
+warning. An excerpt of a file that has
+changed on disk since (usually edited by the agent itself) is dropped, and the file
+is named once instead. Nothing is restored or rewritten. Handoff capsules do not carry it yet.
 
 The daemon is the only writer. Its worker discovers cloud scopes, verifies
 signatures, uses conditional reads and writes, and reconciles conflicts. It
@@ -62,6 +80,18 @@ A matching turn gets up to three whole archive excerpts and a separate
 current local approval, including after the request returns. A missing
 correction, a changed source, denial by local policy, payment failure or
 a request deadline leaves the turn with its ordinary hot context.
+
+After a turn verifies, the snapshot is kept locally (`recall-cache.json` in the
+approval directory). The next matching turn is served from it at once if it
+still matches the approval digest and was verified live within the last hour,
+and the paid recall request runs in the background, so each served turn still
+makes one billed request. If that request does not verify (a superseded or
+missing record, payment failure, deadline), the cached snapshot is dropped and
+the following turn waits for a live answer, as before; a turn that overlaps a
+pending revalidation waits for it. So a changed record, or a failed payment,
+can let one cached turn through before it is withheld. A cached turn carries no
+pack id; the background pack is recorded in the activity log. Revoking an
+approval discards the cache.
 
 ## Multiple machines and commands
 
