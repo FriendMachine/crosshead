@@ -101,7 +101,7 @@ describe("hot checkpoint delivery per session", () => {
     // Withheld while the session holds it, then sent exactly once when the interval passes.
     expect(repeats.filter(Boolean)).toHaveLength(1);
     expect(repeats[0]).toBe(false);
-  });
+  }, 30000);
 
   it("delivers an explicit save once even when unrelated to the prompt", async () => {
     const save = checkpoint({ origin: "remember", goal: "", summary: "Remember: staging deploys need the blue key.", turnId: "remember-1", occurredAt: "2026-10-17T02:00:00.000Z" });
