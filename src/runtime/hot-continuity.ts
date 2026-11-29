@@ -1,5 +1,7 @@
+import { createHash } from "crypto";
 import { compactContinuitySummary } from "./summary-compaction";
 import { normalizeTaskEvidence, preferFileSources, renderTaskEvidence, taskEvidenceChars, type TaskEvidence } from "./task-evidence";
+import { describeWorkspaceDrift, fileExcerptState, type WorkspaceGitState } from "./workspace-state";
 import { IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 
 // Capture and delivery have separate bounds. Keep exact findings, including list/code
@@ -19,6 +21,9 @@ export const HOT_CONTEXT_LIMIT = 4200;
 // back to the small budget. This bounds the complete rendering that is paged.
 export const HOT_FULL_RENDER_LIMIT = 80000;
 const MAX_CHECKPOINTS = 12;
+// Explicit saves per workspace kept ahead of other history (the user chose them).
+export const PROTECTED_SAVES = 3;
+export const PROTECTED_SAVES_TOTAL = 6;
 // The hot-sync replica (hot-sync-replica.ts) refuses a checkpoint whose request,
 // finding and serialized evidence exceed 30,000 characters. Every stored
 // checkpoint is kept under that with the same measure, so a checkpoint that is
@@ -42,7 +47,20 @@ export type HotContinuityCheckpoint = {
 export type SelectedHotCheckpoint = HotContinuityCheckpoint & {
   // A read-time view over retained checkpoints, not a second persisted ledger.
   earlierFindings?: Array<{ runtime: string; occurredAt: string; summary: string }>;
+  /**
+   * Why this entry was selected. "unrelated" is the top-ranked checkpoint when
+   * the prompt shares no terms with any checkpoint: a session's first prompt
+   * still gets it in full, a later prompt only a pointer to it.
+   */
+  match?: "related" | "unrelated" | "saved" | "imported";
 };
+
+/** Content identity of a selected checkpoint: equal digests render the same text. */
+export const hotCheckpointDigest = (entry: SelectedHotCheckpoint): string =>
+  createHash("sha256").update(JSON.stringify([
+    entry.workspaceId, entry.runtime, entry.origin ?? null, entry.goal, entry.summary, entry.occurredAt,
+    entry.evidence?.sources.map(source => source.sha256) ?? [], entry.earlierFindings?.map(f => [f.occurredAt, f.summary]) ?? [],
+  ])).digest("hex").slice(0, 16);
 
 const record = (value: unknown): Record<string, unknown> | null => {
   if (typeof value === "string") {
@@ -80,15 +98,26 @@ const checkpointSize = (entry: Pick<HotContinuityCheckpoint, "goal" | "summary" 
 /** Drop the lowest-priority sources (the last ones) until the checkpoint fits the sync budget. */
 const fitCheckpoint = <T extends Pick<HotContinuityCheckpoint, "goal" | "summary" | "evidence">>(entry: T): T => {
   let evidence = entry.evidence;
+  // Names of dropped sources and untracked files are worth less than any excerpt: they go first.
+  if (evidence && checkpointSize({ ...entry, evidence }) > HOT_CHECKPOINT_BUDGET && (evidence.omittedSources || evidence.workspace?.untracked.length)) {
+    const { omittedSources: _names, ...rest } = evidence;
+    evidence = { ...rest, ...(rest.workspace ? { workspace: { ...rest.workspace, untracked: [], untrackedOmitted: (rest.workspace.untrackedOmitted ?? 0) + rest.workspace.untracked.length } } : {}) };
+  }
   while (evidence?.sources.length && checkpointSize({ ...entry, evidence }) > HOT_CHECKPOINT_BUDGET) {
-    evidence = { ...evidence, sources: evidence.sources.slice(0, -1), omitted: evidence.omitted + 1 };
+    const last = evidence.sources[evidence.sources.length - 1]!;
+    const next = { ...evidence, sources: evidence.sources.slice(0, -1), omitted: evidence.omitted + 1 };
+    const named = { ...next, omittedSources: [...(evidence.omittedSources ?? []), { source: last.source.slice(0, 160), sha256: last.sha256 }].slice(-8) };
+    evidence = checkpointSize({ ...entry, evidence: named }) <= HOT_CHECKPOINT_BUDGET ? named : next;
   }
   return evidence === entry.evidence ? entry : { ...entry, evidence };
 };
 const commandOf = (source: string): string => source.replace(/ \(exited non-zero\)$/, "");
 
+/** Epoch ms when a checkpoint was last delivered on this machine, or 0. */
+export type HotCheckpointLastUsed = (entry: HotContinuityCheckpoint) => number;
+
 export const updateHotCheckpoints = (
-  previous: unknown, next: HotContinuityCheckpoint
+  previous: unknown, next: HotContinuityCheckpoint, lastUsed?: HotCheckpointLastUsed
 ): HotContinuityCheckpoint[] => {
   const sameTurn = (entry: HotContinuityCheckpoint): boolean =>
     entry.runtime === next.runtime && entry.workspaceId === next.workspaceId &&
@@ -104,27 +133,54 @@ export const updateHotCheckpoints = (
   // Stop may follow compaction, after the source has left the host transcript.
   // Keep earlier evidence; repeated quotes dedupe by bytes, while conflicting
   // versions remain visible. Observation recency alone cannot establish authority.
-  const evidence = freshEvidence?.sources.length ? normalizeTaskEvidence({ ...freshEvidence,
+  const merged = freshEvidence?.sources.length ? normalizeTaskEvidence({ ...freshEvidence,
+    omittedSources: [...(prior?.evidence?.omittedSources ?? []), ...(freshEvidence.omittedSources ?? [])],
     // Two captures of one command (the per-call hook and the end-of-turn
     // transcript, or a rerun) are one observation: the newest replaces the older.
     // Differing versions of a file are kept so they can be reconciled.
     sources: preferFileSources([...freshEvidence.sources, ...(prior?.evidence?.sources ?? []).filter(s =>
       !freshEvidence.sources.some(n => n.sha256 === s.sha256 || (s.source.startsWith("$ ") && commandOf(n.source) === commandOf(s.source))))]),
   }) : prior?.evidence ?? freshEvidence;
+  // The newest capture's git state describes the tree this checkpoint now reflects.
+  const workspace = freshEvidence?.workspace ?? prior?.evidence?.workspace;
+  const evidence = merged && workspace && merged.workspace !== workspace ? { ...merged, workspace } : merged;
   const entries = old.filter((entry) => !sameTurn(entry));
   entries.push(fitCheckpoint({ ...next, goal: next.goal.slice(0, HOT_REQUEST_LIMIT),
     ...(next.goalTruncated || next.goal.length > HOT_REQUEST_LIMIT ? { goalTruncated: true } : {}),
     summary: captureHotFinding(next.summary), ...(evidence ? { evidence } : {}) }));
-  const bounded: HotContinuityCheckpoint[] = [];
-  let size = 0;
-  for (const entry of entries.reverse()) {
+  // Retention order: the newest checkpoint (the present), then the latest explicit
+  // saves of each workspace, then the rest by most recent use or capture. An entry
+  // that does not fit is skipped, so a smaller one behind it can still be kept.
+  const newest = entries[entries.length - 1]!;
+  const history = entries.slice(0, -1);
+  const savesByWorkspace = new Map<string, HotContinuityCheckpoint[]>();
+  for (const entry of history.filter(entry => entry.origin === "remember").sort((a, b) => timestamp(b.occurredAt) - timestamp(a.occurredAt))) {
+    const key = entry.workspaceId ?? "";
+    savesByWorkspace.set(key, [...(savesByWorkspace.get(key) ?? []), entry]);
+  }
+  const saves = new Set<HotContinuityCheckpoint>();
+  let savedChars = 0;
+  for (const entry of [...savesByWorkspace.values()].flatMap(list => list.slice(0, PROTECTED_SAVES))
+    .sort((a, b) => timestamp(b.occurredAt) - timestamp(a.occurredAt)).slice(0, PROTECTED_SAVES_TOTAL)) {
+    // Saves may take at most half the history budget.
     const chars = entry.goal.length + entry.summary.length + taskEvidenceChars(entry.evidence);
-    // The newest checkpoint is always kept; the bound trims history, not the present.
-    if (bounded.length > 0 && (bounded.length >= MAX_CHECKPOINTS || size + chars > MAX_HISTORY_CHARS)) break;
-    bounded.push(entry);
+    if (savedChars + chars > MAX_HISTORY_CHARS / 2) continue;
+    savedChars += chars;
+    saves.add(entry);
+  }
+  const recency = (entry: HotContinuityCheckpoint): number => Math.max(timestamp(entry.occurredAt), lastUsed?.(entry) ?? 0);
+  const rest = history.filter(entry => !saves.has(entry)).map((entry, index) => ({ entry, index }))
+    .sort((a, b) => recency(b.entry) - recency(a.entry) || b.index - a.index).map(({ entry }) => entry);
+  const kept = new Set<HotContinuityCheckpoint>([newest]);
+  let size = newest.goal.length + newest.summary.length + taskEvidenceChars(newest.evidence);
+  for (const entry of [...[...saves].sort((a, b) => timestamp(b.occurredAt) - timestamp(a.occurredAt)), ...rest]) {
+    const chars = entry.goal.length + entry.summary.length + taskEvidenceChars(entry.evidence);
+    if (kept.size >= MAX_CHECKPOINTS || size + chars > MAX_HISTORY_CHARS) continue;
+    kept.add(entry);
     size += chars;
   }
-  return bounded.reverse();
+  // Stored order stays chronological by capture.
+  return entries.filter(entry => kept.has(entry));
 };
 
 const STOP_WORDS = new Set(("a an and are as at be been but by can do for from had has have i if in into is it its may of on or our should that the their then there these they this to was we were will with would you your").split(" "));
@@ -219,6 +275,8 @@ export const selectHotCheckpoints = (
     const evidence = evidenceEntries.length ? normalizeTaskEvidence({ version: 1,
       coverage: evidenceEntries.some(e => e.coverage === "bounded") ? "bounded" : "unavailable",
       omitted: Math.max(...evidenceEntries.map(e => e.omitted)), sources: evidenceEntries.flatMap(e => e.sources),
+      omittedSources: evidenceEntries.flatMap(e => e.omittedSources ?? []).reverse(),
+      workspace: evidenceEntries.find(e => e.workspace)?.workspace,
     }) : undefined;
     const seen = new Set([latest.summary]);
     const earlierFindings = entries.slice(1).filter(entry => {
@@ -241,14 +299,14 @@ export const selectHotCheckpoints = (
   }).sort((a, b) => b.score - a.score || a.index - b.index);
   const first = scored[0];
   if (!first) return [];
-  const chosen = scored.filter((entry, index) => index === 0 || (entry.score > 0 && entry.score >= first.score * 0.6))
-    .slice(0, 2).map(({ entry }) => entry);
+  const chosen: SelectedHotCheckpoint[] = scored.filter((entry, index) => index === 0 || (entry.score > 0 && entry.score >= first.score * 0.6))
+    .slice(0, 2).map(({ entry, score }) => ({ ...entry, match: score > 0 ? "related" as const : "unrelated" as const }));
   // An explicit save is a deliberate handoff. Boilerplate shared between an
   // unrelated later request and the current one must not rank it out, so the
   // most recent save in this workspace is always included. One only: every
   // extra entry divides the small per-prompt budget further.
-  const saved = chosen.some(entry => entry.origin === "remember") ? [] : unique.filter(entry => entry.origin === "remember")
-    .sort((a, b) => timestamp(b.occurredAt) - timestamp(a.occurredAt)).slice(0, 1);
+  const saved: SelectedHotCheckpoint[] = chosen.some(entry => entry.origin === "remember") ? [] : unique.filter(entry => entry.origin === "remember")
+    .sort((a, b) => timestamp(b.occurredAt) - timestamp(a.occurredAt)).slice(0, 1).map(entry => ({ ...entry, match: "saved" as const }));
   // A handoff just imported here is what the next session came to continue. Include the latest
   // import, first, until the workspace has recorded a few newer checkpoints (one turn finishing
   // in the session that ran the import must not end it), even when the prompt shares no words with
@@ -260,17 +318,44 @@ export const selectHotCheckpoints = (
   const newerWork = latestImport ? unique.filter(entry => entry !== latestImport && timestamp(entry.occurredAt) > importedAt).length : 0;
   const pinned = latestImport && newerWork < IMPORT_PIN_NEWER_LIMIT &&
     importedAt <= now + IMPORT_PIN_SKEW_MS && importedAt >= now - IMPORT_PIN_MAX_AGE_MS ? latestImport : null;
-  return pinned ? [pinned, ...[...chosen, ...saved].filter(entry => entry !== pinned)] : [...chosen, ...saved];
+  if (!pinned) return [...chosen, ...saved];
+  const pinnedKey = (entry: SelectedHotCheckpoint): boolean =>
+    entry.workspaceId === pinned.workspaceId && entry.turnId === pinned.turnId && entry.occurredAt === pinned.occurredAt && entry.summary === pinned.summary;
+  const chosenPin = chosen.find(pinnedKey);
+  return [{ ...pinned, match: chosenPin?.match === "related" ? "related" : "imported" }, ...[...chosen, ...saved].filter(entry => !pinnedKey(entry))];
 };
 
-export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength = HOT_CONTEXT_LIMIT): string => {
+/**
+ * One line instead of a checkpoint that shares no terms with the prompt. The
+ * session can still reach it, but its findings do not occupy every prompt.
+ */
+export const renderHotCheckpointPointer = (entry: SelectedHotCheckpoint, readCommand: string | null): string => {
+  const request = entry.goal.replace(/\s+/g, " ").trim();
+  const label = request ? `"${request.length > 120 ? `${request.slice(0, 117)}...` : request}"` : "an earlier task";
+  const how = readCommand ? `read it with: ${readCommand} (or search: crosshead memory search "<query>")` : 'search it with: crosshead memory search "<query>"';
+  return `Crosshead: a saved checkpoint for ${label} (${entry.runtime}, ${entry.occurredAt || "time unknown"}) shares no terms with this prompt and is not shown. If it is relevant, ${how}`;
+};
+
+/** Where the reader is now, so saved state can be compared with it. */
+export type HotRenderWorkspace = { root: string; git: WorkspaceGitState | null; memo?: Map<string, string> };
+const memoized = (here: HotRenderWorkspace, key: string, compute: () => string): string => {
+  here.memo ??= new Map();
+  if (!here.memo.has(key)) here.memo.set(key, compute());
+  return here.memo.get(key)!;
+};
+
+export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength = HOT_CONTEXT_LIMIT, here?: HotRenderWorkspace): string => {
   if (entries.length === 0) return "";
   let remaining = maxLength;
   const parts: string[] = [];
-  const guidance = "Prior findings. Follow current instructions; reconcile conflicting sources. Observation time alone does not establish authority.";
+  // Conditional sentences, one case each: they are easier to apply than a ranking rule.
+  const guidance = "Prior findings, observed earlier; not current truth. If one conflicts with the user's current message, follow the message. If one conflicts with a file or command output you see now, trust what you see now and say so. If saved findings conflict with each other, the later time does not settle it; check the source.";
   remaining -= guidance.length + 1;
+  // Entries stay in priority order (an import or the best match first) so a page
+  // or budget cut cannot push them out; within an entry the newest state is last.
   for (const [index, entry] of entries.entries()) {
-    const heading = `${entry.origin === "remember" ? "Explicitly saved memory" : "Hot memory findings"} (${entry.runtime}):\n`;
+    const drift = here ? memoized(here, `drift:${JSON.stringify(entry.evidence?.workspace ?? null)}`, () => describeWorkspaceDrift(entry.evidence?.workspace, here.git, here.root)) : "";
+    const heading = `${entry.origin === "remember" ? "Explicitly saved memory" : "Hot memory findings"} (${entry.runtime}):\n${drift ? `${drift}\n` : ""}`;
     // Every selected task gets room; one large history must not silently erase
     // another selected amendment or task. Unused space flows to later entries.
     const available = Math.floor(remaining / (entries.length - index)) - heading.length - 1;
@@ -284,21 +369,33 @@ export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength
     // may crowd the other out: the finding keeps up to 45% when both are large.
     const shared = available - request.length - historyReserve;
     const findingReserve = Math.min(entry.summary.length + 20, Math.max(650, Math.floor(shared * 0.45)));
-    const evidence = entry.evidence?.sources.length ? renderTaskEvidence(entry.evidence, Math.max(0, shared - findingReserve), entry.goal) : "";
-    const findingBudget = available - request.length - historyReserve - (evidence ? evidence.length + 16 : 0);
+    const evidence = entry.evidence?.sources.length ? renderTaskEvidence(entry.evidence, Math.max(0, shared - findingReserve), entry.goal,
+      here ? { workspaceRoot: here.root, head: here.git?.head ?? null, fileState: (file, excerpt) => memoized(here, `file:${file}\0${excerpt.slice(0, 1500)}`, () => fileExcerptState(here.root, file, excerpt)) as "missing" | "changed" | "same" } : undefined) : "";
+    const latestLabel = entry.earlierFindings?.length ? `Latest agent finding (${entry.runtime} at ${entry.occurredAt}): ` : evidence ? "Agent finding: " : "";
+    const findingBudget = available - request.length - historyReserve - (evidence ? evidence.length + 1 : 0) - latestLabel.length;
     const summary = entry.summary.length <= findingBudget ? entry.summary : compactContinuitySummary(entry.summary, findingBudget);
-    const historyBudget = entry.earlierFindings?.length ? available - request.length - summary.length - (evidence ? evidence.length + 16 : 0) : 0;
+    const historyBudget = entry.earlierFindings?.length ? available - request.length - summary.length - latestLabel.length - (evidence ? evidence.length + 1 : 0) - 1 : 0;
     let history = "";
-    if (historyBudget > 100) {
-      history = "\nEarlier agent findings (may be superseded; bounded excerpts):";
+    const historyHeader = `Earlier agent findings (superseded by the latest finding at ${entry.occurredAt || "a later time"} where they conflict; bounded excerpts):`;
+    if (historyBudget - historyHeader.length - 1 > 100) {
+      // Oldest first, then the latest finding: the newest state is read last.
+      // Budget goes to the most recent earlier finding first; the text then reads oldest to newest.
+      const pieces: string[] = [];
+      let used = 0;
       for (const prior of entry.earlierFindings ?? []) {
 	const prefix = `\n${prior.runtime} at ${prior.occurredAt}: `;
-	const space = historyBudget - history.length - prefix.length - 24;
+	const space = historyBudget - historyHeader.length - 1 - used - prefix.length - 24;
 	if (space < 60) break;
-	history += prefix + prior.summary.slice(0, space) + (prior.summary.length > space ? " [finding incomplete]" : "");
+	const piece = prefix + prior.summary.slice(0, space) + (prior.summary.length > space ? " [finding incomplete]" : "");
+	pieces.push(piece);
+	used += piece.length;
       }
+      const body = pieces.reverse().join("");
+      // A header with no finding under it is noise.
+      if (body) history = `${historyHeader}${body}\n`;
     }
-    const finding = `${request}${evidence ? `${evidence}\nAgent finding: ${summary}` : summary}${history}`.slice(0, available);
+    const latest = history || evidence ? latestLabel || "Agent finding: " : "";
+    const finding = `${request}${evidence ? `${evidence}\n` : ""}${history}${latest}${summary}`.slice(0, available);
     parts.push(`${heading}${finding}`);
     remaining -= heading.length + finding.length + 1;
   }

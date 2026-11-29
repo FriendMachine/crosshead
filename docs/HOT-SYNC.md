@@ -19,8 +19,26 @@ Pending checkpoints have a separate durable outbox. They survive restart,
 network failure, and retry exhaustion, even when they no longer fit the recent
 context view. Each upload is at most 128 KiB; recent context retains at most 12
 checkpoints and 30,000 characters, with the existing 4,200-character prompt
-budget. The store allows 64 MiB per identity and API origin. A full or unwritable
+budget. After the newest checkpoint, the latest three explicit saves of each
+workspace (six in all, within half the character budget) are kept ahead of
+other history, so newer turns do not evict them. Devices still on an older
+client retain by recency and can drop them until they upgrade. Local-only
+profiles (no hot sync) also keep history that is still being delivered to
+sessions ahead of idle, merely recent history; synced profiles do not, so that
+every device retains the same set. The store allows 64 MiB per identity and API origin. A full or unwritable
 store fails the new capture explicitly and preserves existing pending captures.
+
+A checkpoint's evidence may carry the git state of the workspace it was
+captured in (`evidence.workspace`: HEAD, branch, uncommitted changes, and up to
+10 untracked files with content hashes; names that look private are left out), and command output may carry the
+commit it ran at. The field is optional and travels inside the opaque evidence,
+so older clients ignore it, and it counts toward the same 30,000-character
+budget. When the checkpoint is shown in a tree that differs, the prompt gets one
+warning line and marks on the affected excerpts. If HEAD has only moved forward on
+the same branch (the saved commit is an ancestor), the line just says so, without a
+warning. An excerpt of a file that has
+changed on disk since (usually edited by the agent itself) is dropped, and the file
+is named once instead. Nothing is restored or rewritten. Handoff capsules do not carry it yet.
 
 The daemon is the only writer. Its worker discovers cloud scopes, verifies
 signatures, uses conditional reads and writes, and reconciles conflicts. It
