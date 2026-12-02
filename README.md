@@ -122,6 +122,9 @@ scope change. Source excerpts are off for new bindings unless you choose
 `--source-excerpts on`. Checkpoints can still contain prompts and summaries.
 
 Other hosts use `crosshead quickstart --adapter pi|omp|hermes|opencode|agy`.
+An autonomous agent without a coding host uses `--adapter none` and the plain
+CLI: `crosshead remember "<fact>"`, `crosshead memory hot` and
+`crosshead memory search "<query>"`.
 
 The installer downloads one release tarball, checks its SHA-256 against the
 installer script, installs the runtime npm dependencies with install scripts
@@ -237,7 +240,11 @@ a fresh session after choosing either setting.
   with the prompt is shown only as a one-line pointer with the command that
   reads it.
 - `crosshead remember "<fact>"` saves one explicit fact for the current project; new sessions in
-  either host receive it.
+  any host there receive it, and `crosshead memory hot` shows it. Inside a Claude Code or
+  Codex session it saves for that session's host. An agent with no coding host (set up with
+  `crosshead quickstart --adapter none`) saves under the `generic` runtime: that is the default
+  when the runtime home has no Claude Code or Codex adapter, and `--host none` selects it
+  anywhere.
 - `crosshead status`, `crosshead doctor` and `crosshead logs` show what the
   runtime is doing. Local state lives in `~/.crosshead/state/`.
 

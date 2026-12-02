@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const tar = require("tar");
+const { extract, list } = require("tar");
 const args = process.argv.slice(2);
 const smoke = args.includes("--smoke");
 const releaseDir = path.resolve(args.find((arg) => !arg.startsWith("--")) ?? "release");
@@ -52,9 +52,11 @@ if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(manifest.releaseId)) fail("releas
 
 const installPath = path.join(releaseDir, manifest.artifacts.install.file);
 const seen = new Set();
-await tar.t({
+// tar 8 awaits a promise returned by onEntry before it reads the next entry.
+await list({
 	file: installPath,
-	onentry: (entry) => {
+	strict: true,
+	onEntry: async (entry) => {
 		const name = entry.path.replace(/\\/g, "/");
 		if (entry.type !== "File") {
 			fail(`install tarball has non-file entry ${name} (${entry.type})`);
@@ -62,23 +64,19 @@ await tar.t({
 		}
 		seen.add(name);
 		if (!ALLOWED.test(name)) fail(`install tarball has unexpected path ${name}`);
-		const chunks = [];
-		entry.on("data", (chunk) => chunks.push(chunk));
-		entry.on("end", () => {
-			const text = Buffer.concat(chunks).toString("utf8");
-			for (const pattern of FORBIDDEN_CONTENT) {
-				if (pattern.test(text)) fail(`${name} matches forbidden pattern ${pattern}`);
+		const text = await entry.text();
+		for (const pattern of FORBIDDEN_CONTENT) {
+			if (pattern.test(text)) fail(`${name} matches forbidden pattern ${pattern}`);
+		}
+		if (name === "package.json") {
+			const pkg = JSON.parse(text);
+			if (pkg.version !== manifest.version) fail("package.json version does not match manifest");
+			if (pkg.license !== "Apache-2.0") fail("install package.json must declare Apache-2.0");
+			const allowed = new Set(["@noble/curves", "nostr-tools", "tar", "sigstore", "snappyjs", "semver"]);
+			for (const dep of Object.keys(pkg.dependencies ?? {})) {
+				if (!allowed.has(dep)) fail(`unexpected runtime dependency ${dep}; review and update the allowlist deliberately`);
 			}
-			if (name === "package.json") {
-				const pkg = JSON.parse(text);
-				if (pkg.version !== manifest.version) fail("package.json version does not match manifest");
-				if (pkg.license !== "Apache-2.0") fail("install package.json must declare Apache-2.0");
-				const allowed = new Set(["@noble/curves", "nostr-tools", "tar", "sigstore", "snappyjs", "semver"]);
-				for (const dep of Object.keys(pkg.dependencies ?? {})) {
-					if (!allowed.has(dep)) fail(`unexpected runtime dependency ${dep}; review and update the allowlist deliberately`);
-				}
-			}
-		});
+		}
 	},
 });
 for (const required of REQUIRED) {
@@ -89,17 +87,14 @@ for (const artifactName of ["runtimePackage", "protocolPackage"]) {
 	const artifact = manifest.artifacts[artifactName];
 	const entries = new Set();
 	let declaredLicense = null;
-	await tar.t({
+	await list({
 		file: path.join(releaseDir, artifact.file),
-		onentry: (entry) => {
+		strict: true,
+		onEntry: async (entry) => {
 			const name = entry.path.replace(/\\/g, "/");
 			entries.add(name);
 			if (name !== "package/package.json") return;
-			const chunks = [];
-			entry.on("data", (chunk) => chunks.push(chunk));
-			entry.on("end", () => {
-				declaredLicense = JSON.parse(Buffer.concat(chunks).toString("utf8")).license ?? null;
-			});
+			declaredLicense = JSON.parse(await entry.text()).license ?? null;
 		},
 	});
 	for (const required of ["package/LICENSE", "package/TRADEMARKS.md"]) {
@@ -111,7 +106,7 @@ for (const artifactName of ["runtimePackage", "protocolPackage"]) {
 if (smoke && failures.length === 0) {
 	const stage = mkdtempSync(path.join(os.tmpdir(), "crosshead-release-smoke-"));
 	try {
-		await tar.x({ file: installPath, cwd: stage });
+		await extract({ file: installPath, cwd: stage, strict: true });
 		execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: stage, stdio: "pipe" });
 		const home = path.join(stage, "home");
 		const output = execFileSync(process.execPath, [path.join(stage, "dist/runtime/cli.js"), "capabilities", "--json"], {

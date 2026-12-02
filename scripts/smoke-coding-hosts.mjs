@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import os from 'node:os';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const tar = require('tar');
+const { extract } = require('tar');
 const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'crosshead-coding-hosts-')));
 const output = path.resolve(process.env.CROSSHEAD_TEST_LOG_DIR ?? '.coding-host-test-logs');
 mkdirSync(output, { recursive: true });
@@ -82,7 +82,7 @@ try {
 	const manifest = JSON.parse(readFileSync(path.join(releaseDir, 'crosshead-release.json'), 'utf8'));
 	const archive = path.join(releaseDir, manifest.artifacts.install.file);
 	assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'), manifest.artifacts.install.sha256);
-	await tar.x({ file: archive, cwd: installed });
+	await extract({ file: archive, cwd: installed, strict: true });
 	results.hosts = { claude: (await run('claude-version', nativeClaude, ['--version'])).trim(), codex: (await run('codex-version', nativeCodex, ['--version'])).trim() };
 	await run('runtime-dependencies', 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], installed);
 	const fromInstalled = createRequire(path.join(installed, 'package.json'));
