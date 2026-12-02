@@ -1662,10 +1662,9 @@ const downloadRuntimeRelease = async (
 	const tempDir = mkdtempSync(path.join(releaseParent, ".crosshead-runtime-release-"));
 	const stageRoot = path.join(tempDir, "release");
 	try {
-		const tarballPath = path.join(tempDir, "crosshead-runtime.tgz");
-		writeFileSync(tarballPath, tarball);
 		mkdirSync(stageRoot, { recursive: true });
-		await extractRuntimeReleaseArchive(tarballPath, stageRoot);
+		// Extract from the buffer whose digest was just verified, not from a file that could change.
+		await extractRuntimeReleaseArchive(tarball, stageRoot);
 		for (const requiredPath of [
 			"package.json",
 			"package-lock.json",

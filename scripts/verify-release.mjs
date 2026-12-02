@@ -14,7 +14,17 @@ import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const { extract, list } = require("tar");
+const { list } = require("tar");
+// The smoke install extracts with the runtime's own release extractor, so the check covers the
+// same validation an installed client applies. It is the built copy, from `npm run build`
+// (release:build runs it).
+const loadReleaseExtractor = () => {
+	try {
+		return require("../dist/runtime/release-archive.js").extractRuntimeReleaseArchive;
+	} catch (error) {
+		throw new Error(`verify-release --smoke needs dist/runtime/release-archive.js; run npm run build first (${error.message})`);
+	}
+};
 const args = process.argv.slice(2);
 const smoke = args.includes("--smoke");
 const releaseDir = path.resolve(args.find((arg) => !arg.startsWith("--")) ?? "release");
@@ -39,8 +49,10 @@ const FORBIDDEN_CONTENT = [
 	/\bAKIA[0-9A-Z]{16}\b/,
 ];
 
+const verifiedBytes = new Map();
 for (const artifact of Object.values(manifest.artifacts)) {
 	const buffer = readFileSync(path.join(releaseDir, artifact.file));
+	verifiedBytes.set(artifact.file, buffer);
 	const digest = createHash("sha256").update(buffer).digest("hex");
 	if (digest !== artifact.sha256) fail(`${artifact.file}: sha256 ${digest} does not match manifest ${artifact.sha256}`);
 	if (buffer.length !== artifact.bytes) fail(`${artifact.file}: size does not match manifest`);
@@ -50,11 +62,10 @@ if (manifest.releaseId !== `${manifest.version}-${manifest.artifacts.install.sha
 }
 if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(manifest.releaseId)) fail("releaseId is not path-safe");
 
-const installPath = path.join(releaseDir, manifest.artifacts.install.file);
 const seen = new Set();
 // tar 8 awaits a promise returned by onEntry before it reads the next entry.
 await list({
-	file: installPath,
+	input: verifiedBytes.get(manifest.artifacts.install.file),
 	strict: true,
 	onEntry: async (entry) => {
 		const name = entry.path.replace(/\\/g, "/");
@@ -106,7 +117,7 @@ for (const artifactName of ["runtimePackage", "protocolPackage"]) {
 if (smoke && failures.length === 0) {
 	const stage = mkdtempSync(path.join(os.tmpdir(), "crosshead-release-smoke-"));
 	try {
-		await extract({ file: installPath, cwd: stage, strict: true });
+		await loadReleaseExtractor()(verifiedBytes.get(manifest.artifacts.install.file), stage);
 		execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: stage, stdio: "pipe" });
 		const home = path.join(stage, "home");
 		const output = execFileSync(process.execPath, [path.join(stage, "dist/runtime/cli.js"), "capabilities", "--json"], {

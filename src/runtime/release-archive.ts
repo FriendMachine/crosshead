@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, realpathSync } from "fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "fs";
 import path from "path";
 import { extract, list } from "tar";
 
@@ -24,24 +24,41 @@ const safeReleaseEntry = (entry: ArchiveEntry): boolean => {
 	return !name.split("/").includes("..");
 };
 
-/** Reads the archive headers and refuses it before anything is written. */
-export const validateRuntimeReleaseArchive = async (tarballPath: string): Promise<void> => {
+/**
+ * The archive bytes. A path is read once, so every later step sees the same bytes;
+ * callers that verified a digest should pass the verified buffer itself.
+ */
+const archiveBytes = (archive: Uint8Array | string): Uint8Array =>
+	typeof archive === "string" ? readFileSync(archive) : archive;
+
+/** Reads the archive headers and refuses it, at the first unsafe entry, before anything is written. */
+export const validateRuntimeReleaseArchive = async (archive: Uint8Array | string): Promise<void> => {
 	let entries = 0;
 	let extractedBytes = 0;
-	let unsafe = false;
 	await list({
-		file: tarballPath,
+		input: archiveBytes(archive),
 		strict: true,
 		onEntry: (entry) => {
-			if (unsafe) return;
 			entries += 1;
 			extractedBytes += entry.size;
+			// list() awaits onEntry and stops reading when it throws.
 			if (entries > RUNTIME_RELEASE_MAX_ENTRIES || extractedBytes > RUNTIME_RELEASE_MAX_EXTRACTED_BYTES || !safeReleaseEntry(entry)) {
-				unsafe = true;
+				throw new Error(UNSAFE_ARCHIVE);
 			}
 		},
 	});
-	if (unsafe) throw new Error(UNSAFE_ARCHIVE);
+};
+
+/** The stage must be a real, empty directory: not a symlink, and with nothing planted in it. */
+const assertEmptyStage = (stageRoot: string): void => {
+	let stat;
+	try {
+		stat = lstatSync(stageRoot);
+	} catch {
+		throw new Error("Runtime release stage directory does not exist");
+	}
+	if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Runtime release stage must be a real directory, not a symlink");
+	if (readdirSync(stageRoot).length > 0) throw new Error("Runtime release stage directory must be empty");
 };
 
 /** After extraction, every path under the stage must be a real file or directory inside it. */
@@ -62,16 +79,20 @@ const assertStageContained = (stageRoot: string): void => {
 };
 
 /**
- * Validates a downloaded runtime release and extracts it into an empty stage directory.
- * The same entry rule is applied three times: to the headers before extraction, as the
- * extraction filter (so a differential between the two reads cannot add an entry), and
- * to the extracted tree. tar's own containment checks remain on (no preservePaths).
+ * Validates a runtime release and extracts it into an empty stage directory. Pass the bytes whose
+ * digest was verified: both tar passes read that buffer, so the file cannot change between the
+ * digest check, validation and extraction. The same entry rule is applied three times: to the
+ * headers before extraction, as the extraction filter (so a differential between the two reads
+ * cannot add an entry), and to the extracted tree. tar's own containment checks remain on (no
+ * preservePaths).
  */
-export const extractRuntimeReleaseArchive = async (tarballPath: string, stageRoot: string): Promise<void> => {
-	await validateRuntimeReleaseArchive(tarballPath);
+export const extractRuntimeReleaseArchive = async (archive: Uint8Array | string, stageRoot: string): Promise<void> => {
+	const bytes = archiveBytes(archive);
+	assertEmptyStage(stageRoot);
+	await validateRuntimeReleaseArchive(bytes);
 	let refused = false;
 	await extract({
-		file: tarballPath,
+		input: bytes,
 		cwd: path.resolve(stageRoot),
 		strict: true,
 		preserveOwner: false,
