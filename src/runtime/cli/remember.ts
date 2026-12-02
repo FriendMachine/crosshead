@@ -14,7 +14,7 @@ type EntryType = (typeof ENTRY_TYPES)[number];
 
 /**
  * The runtime id that an agent with no coding-host adapter saves under (quickstart --adapter none,
- * or any process outside a Claude Code or Codex session). Hot memory is partitioned by runtime and
+ * or --host none). Hot memory is partitioned by runtime and
  * workspace, and every host's sessions in the same project read all partitions, so a memory saved
  * here reaches Claude Code, Codex and the other hosts there as well.
  */
@@ -36,17 +36,21 @@ const codingHostConfigured = (home: string | undefined, host: (typeof CODING_HOS
 
 /**
  * The host this command runs under: an explicit --host; else the Claude Code or Codex session that
- * runs it; else, when this home has no Claude Code or Codex adapter, the generic runtime.
+ * runs it, when Crosshead manages that host here; else, when this home has no Claude Code or Codex
+ * adapter, the generic runtime. An agent set up with --adapter none can be launched from a Claude Code
+ * or Codex shell and inherit its environment, so a session variable alone does not pick a host that
+ * Crosshead does not manage (its adapter could not load).
  */
 const resolveHost = (flag: string | undefined, home: string | undefined): RememberHost => {
 	if (flag === "claude-code" || flag === "codex") return flag;
 	if (flag === "none" || flag === GENERIC_REMEMBER_RUNTIME) return GENERIC_REMEMBER_RUNTIME;
 	if (flag) throw new Error("--host must be claude-code, codex or none");
-	if (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE) return "claude-code";
-	if (process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID) return "codex";
 	const configured = CODING_HOSTS.filter(host => codingHostConfigured(home, host));
-	// CODEX_HOME is also set in shells that merely have Codex installed; trust it only when Crosshead manages Codex here.
-	if (process.env.CODEX_HOME && configured.includes("codex")) return "codex";
+	// CODEX_HOME is also set in shells that merely have Codex installed, so it is the weakest signal.
+	const sessionHost = process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE ? "claude-code"
+		: process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || process.env.CODEX_HOME ? "codex"
+		: null;
+	if (sessionHost && configured.includes(sessionHost)) return sessionHost;
 	if (configured.length === 0) return GENERIC_REMEMBER_RUNTIME;
 	throw new Error(
 		`Could not tell whether this is Claude Code or Codex; pass --host ${configured.join(" or --host ")}, or --host none to save it for an agent without a coding host`

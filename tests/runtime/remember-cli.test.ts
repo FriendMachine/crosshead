@@ -22,12 +22,13 @@ import { rememberFromCli } from "../../src/runtime/cli/remember";
 const clearHostEnv = () => {
 	for (const name of ["CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME", "CROSSHEAD_PROFILE", "ONLYBOTS_PROFILE"]) vi.stubEnv(name, "");
 };
-const withCodexAdapter = (): string => {
-	const codexHome = mkdtempSync(path.join(tmpdir(), "xhd-remember-cli-codex-"));
-	mkdirSync(path.join(codexHome, "adapters"), { recursive: true });
-	writeFileSync(path.join(codexHome, "adapters", "codex.json"), JSON.stringify({ name: "codex", version: "0.0.0", status: "installed" }));
-	return codexHome;
+const withAdapter = (name: "codex" | "claude-code"): string => {
+	const adapterHome = mkdtempSync(path.join(tmpdir(), `xhd-remember-cli-${name}-`));
+	mkdirSync(path.join(adapterHome, "adapters"), { recursive: true });
+	writeFileSync(path.join(adapterHome, "adapters", `${name}.json`), JSON.stringify({ name, version: "0.0.0", status: "installed" }));
+	return adapterHome;
 };
+const withCodexAdapter = () => withAdapter("codex");
 
 describe("crosshead remember", () => {
 	const home = mkdtempSync(path.join(tmpdir(), "xhd-remember-cli-"));
@@ -41,9 +42,31 @@ describe("crosshead remember", () => {
 	it("saves positional text for the Claude Code session it runs in", async () => {
 		vi.stubEnv("CLAUDE_CODE_SESSION_ID", "session-123");
 		vi.stubEnv("CLAUDECODE", "1");
-		const out = await rememberFromCli(["Prices", "are", "in", "credits", "--home", home, "--workspace-root", home]);
-		expect(out).toContain("Remembered");
-		expect(calls).toEqual([{ host: "claude-code", input: expect.objectContaining({ content: "Prices are in credits", entryType: "fact", sessionId: "session-123", workspaceRoot: path.resolve(home) }) }]);
+		const claudeHome = withAdapter("claude-code");
+		try {
+			const out = await rememberFromCli(["Prices", "are", "in", "credits", "--home", claudeHome, "--workspace-root", home]);
+			expect(out).toContain("Remembered");
+			expect(calls).toEqual([{ host: "claude-code", input: expect.objectContaining({ content: "Prices are in credits", entryType: "fact", sessionId: "session-123", workspaceRoot: path.resolve(home) }) }]);
+		} finally {
+			rmSync(claudeHome, { recursive: true, force: true });
+		}
+	});
+
+	it("does not pick a session's host that Crosshead does not manage in this home", async () => {
+		clearHostEnv();
+		// An --adapter none agent started from a Claude Code shell inherits its variables.
+		vi.stubEnv("CLAUDE_CODE_SESSION_ID", "session-123");
+		vi.stubEnv("CLAUDECODE", "1");
+		await rememberFromCli(["Prices", "are", "in", "credits", "--home", home, "--workspace-root", home]);
+		expect(calls).toEqual([]);
+		expect(emitted).toEqual([expect.objectContaining({ runtime: "generic", sessionId: null })]);
+		// With only Codex set up here, the Claude Code session is ambiguous: ask for --host.
+		const codexHome = withCodexAdapter();
+		try {
+			await expect(rememberFromCli(["x", "--home", codexHome])).rejects.toThrow(/--host codex, or --host none/);
+		} finally {
+			rmSync(codexHome, { recursive: true, force: true });
+		}
 	});
 
 	it("uses Codex when asked and accepts an entry type", async () => {
