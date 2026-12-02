@@ -50,7 +50,7 @@ const installAdapter = async (input: {
 	paths: QuickstartCliPaths;
 }): Promise<string> => {
 	if (input.adapter === "none") {
-		return "Skipped adapter install; an agent without a coding host saves memory with crosshead remember \"<fact>\" and reads it with crosshead memory hot";
+		return "Skipped adapter install; an agent without a coding host saves memory with crosshead remember \"<fact>\" (add --host none when it runs inside a Claude Code or Codex session) and reads it with crosshead memory hot";
 	}
 	if (isNativeHost(input.adapter)) return nativeHostFromCli(input.adapter, input.args);
 	if (input.adapter === "codex") {

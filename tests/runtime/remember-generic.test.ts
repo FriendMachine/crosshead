@@ -20,8 +20,14 @@ afterEach(async () => {
 	vi.unstubAllGlobals();
 });
 
+// Host adapter configs are read from CLAUDE_CONFIG_DIR and CODEX_HOME (else ~/.claude and ~/.codex);
+// point both at an empty directory so the developer's real adapters do not count as set up here.
 const clearHostEnv = () => {
-	for (const name of ["CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME", "CROSSHEAD_PROFILE", "ONLYBOTS_PROFILE"]) vi.stubEnv(name, "");
+	const emptyHostHome = mkdtempSync(path.join(os.tmpdir(), "crosshead-remember-hosts-"));
+	cleanups.push(async () => rmSync(emptyHostHome, { recursive: true, force: true }));
+	for (const name of ["CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_HOME", "CROSSHEAD_PROFILE", "ONLYBOTS_PROFILE"]) vi.stubEnv(name, "");
+	vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(emptyHostHome, "claude"));
+	vi.stubEnv("CODEX_HOME", path.join(emptyHostHome, "codex"));
 };
 
 const genericAgent = async (apiBase: string) => {
