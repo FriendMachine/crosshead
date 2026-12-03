@@ -16,6 +16,12 @@ native_cleanup() {
   local native_status=$?
   trap - EXIT INT TERM
   for native_container in "${native_containers[@]}"; do
+    if [[ $native_status != 0 ]]; then
+      # On failure, keep bounded tails of the turn, host and daemon logs; never the runtime's keys.
+      docker exec "$native_container" sh -c 'for f in /test/*.log /test/runtime/logs/*.log /test/data/opencode/log/*.log /test/hermes/logs/*.log; do
+        [ -f "$f" ] && { printf "===== %s\n" "$f"; tail -c 65536 "$f"; printf "\n"; }; done' \
+        > "$native_logs/${native_container##*-}-diagnostics.log" 2>&1 || true
+    fi
     docker rm -f -v "$native_container" > /dev/null 2>&1 || native_status=1
   done
   docker ps -aq | sort > "$native_logs/containers-after.txt"

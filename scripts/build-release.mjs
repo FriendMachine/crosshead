@@ -17,7 +17,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const tar = require("tar");
+const { create } = require("tar");
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const outDir = path.join(root, "release");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
@@ -57,7 +57,7 @@ const installFiles = [
 ].sort();
 const installName = `crosshead-runtime-install-${version}.tgz`;
 const installPath = path.join(outDir, installName);
-await tar.c({ gzip: { level: 9 }, cwd: root, portable: true, noMtime: true, file: installPath }, installFiles);
+await create({ gzip: { level: 9 }, cwd: root, portable: true, noMtime: true, file: installPath }, installFiles);
 
 // 2. npm packages. npm pack normalizes timestamps and ordering.
 const npmPack = (cwd) =>

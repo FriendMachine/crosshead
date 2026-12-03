@@ -30,9 +30,9 @@ import path from "path";
 import { createHash, randomUUID } from "crypto";
 import { spawn } from "child_process";
 import { startIdleUpdateTimer } from "./runtime-idle-update";
+import { extractRuntimeReleaseArchive } from "./release-archive";
 import { schnorr } from "@noble/curves/secp256k1";
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
-import * as tar from "tar";
 import semver from "semver";
 
 import { OperatorRuntimePolicyBroker, type OperatorWorkspaceManifest } from "./operator-policy";
@@ -858,8 +858,6 @@ export const inspectInstalledRuntimeRelease = (paths: RuntimePaths): InstalledRu
 
 const INSTALLER_SCRIPT_MAX_BYTES = 128 * 1024;
 const RUNTIME_RELEASE_MAX_BYTES = 64 * 1024 * 1024;
-const RUNTIME_RELEASE_MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
-const RUNTIME_RELEASE_MAX_ENTRIES = 20_000;
 const GITHUB_RELEASE_REDIRECT_HOSTS = new Set(["release-assets.githubusercontent.com"]);
 
 type FetchRedirectPolicy = {
@@ -983,36 +981,6 @@ export const isAllowedRuntimeReleaseUrl = (baseUrl: string, releaseId: string, r
 	if (!version) return false;
 	return releaseUrl.toString() ===
 		`https://github.com/FriendMachine/crosshead/releases/download/v${version}/crosshead-runtime-install-${version}.tgz`;
-};
-
-const validateRuntimeReleaseArchive = async (tarballPath: string): Promise<void> => {
-	let entries = 0;
-	let extractedBytes = 0;
-	let validationError: string | null = null;
-	await tar.t({
-		file: tarballPath,
-		onentry: (entry) => {
-			if (validationError) {
-				return;
-			}
-			entries += 1;
-			extractedBytes += entry.size;
-			const normalized = entry.path.replace(/\\/g, "/");
-			const segments = normalized.split("/");
-			if (
-				entries > RUNTIME_RELEASE_MAX_ENTRIES ||
-				extractedBytes > RUNTIME_RELEASE_MAX_EXTRACTED_BYTES ||
-				path.posix.isAbsolute(normalized) ||
-				segments.includes("..") ||
-				(entry.type !== "File" && entry.type !== "Directory")
-			) {
-				validationError = "Runtime release archive contains unsafe or excessive entries";
-			}
-		},
-	});
-	if (validationError) {
-		throw new Error(validationError);
-	}
 };
 
 export const runRuntimeInstallCommand = async (command: string, args: string[], cwd: string, timeoutMs = 120_000): Promise<void> =>
@@ -1694,15 +1662,9 @@ const downloadRuntimeRelease = async (
 	const tempDir = mkdtempSync(path.join(releaseParent, ".crosshead-runtime-release-"));
 	const stageRoot = path.join(tempDir, "release");
 	try {
-		const tarballPath = path.join(tempDir, "crosshead-runtime.tgz");
-		writeFileSync(tarballPath, tarball);
-		await validateRuntimeReleaseArchive(tarballPath);
 		mkdirSync(stageRoot, { recursive: true });
-		await tar.x({
-			cwd: stageRoot,
-			file: tarballPath,
-			preserveOwner: false,
-		});
+		// Extract from the buffer whose digest was just verified, not from a file that could change.
+		await extractRuntimeReleaseArchive(tarball, stageRoot);
 		for (const requiredPath of [
 			"package.json",
 			"package-lock.json",

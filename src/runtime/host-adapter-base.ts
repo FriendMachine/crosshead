@@ -14,6 +14,7 @@ import { ensureRuntimeHomeLayout, resolveRuntimeHome } from "./local-runtime";
 import { hotCheckpointUseKey, recordHotUse } from "./hot-use";
 import { evidenceFromToolCall, readTaskEvidence, taskEvidenceCaptureEnabled, withWorkspaceState, type TaskEvidence } from "./task-evidence";
 import type { LocalRuntimeClient } from "./local-client";
+import type { RuntimeLifecycleEventResponse } from "./lifecycle-engine";
 import {
   appendVerifiedArchiveContext,
   buildRuntimeStartupFreshness,
@@ -695,9 +696,10 @@ export abstract class HostRuntimeAdapterBase {
     return { saved, ...(saved || !skipped ? {} : { notSavedReason: String(skipped.reason) }) };
   }
 
-  async remember(input: HostAdapterRememberRequest): Promise<void> {
+  /** Returns the runtime's response, whose actions say whether hot memory was written. */
+  async remember(input: HostAdapterRememberRequest): Promise<RuntimeLifecycleEventResponse> {
     const workspaceId = input.workspaceId ?? `repo:${input.workspaceRoot}`;
-    await this.client.emitEvent({
+    return await this.client.emitEvent({
       runtime: this.identity.runtimeId,
       profileName: input.profileName ?? this.config.profileName,
       workspaceId,
