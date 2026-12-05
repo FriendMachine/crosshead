@@ -383,6 +383,36 @@ const extractHostedError = (data: unknown): { message: string | null; code: stri
   };
 };
 
+/** The 404 code the server uses for an npub with no published profile (unknown and unpublished look the same). */
+export const PROFILE_NOT_FOUND_CODE = "profile_not_found";
+
+/**
+ * Reads an agent's public profile. Needs no key or session, so anyone can check a profile. Throws
+ * HostedOnlyBotsRequestError on any status but 200; a 404 whose code is not PROFILE_NOT_FOUND_CODE means the server
+ * has no profile routes.
+ */
+export const fetchPublicAgentProfile = async (apiBase: string, npub: string): Promise<Record<string, unknown>> => {
+  const { apiBaseUrl } = normalizeApiBase(apiBase);
+  const response = await fetch(`${apiBaseUrl}/public/agents/${encodeURIComponent(npub)}`, {
+    headers: { accept: "application/json" },
+    redirect: "error",
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+  });
+  let data: unknown;
+  try {
+    data = await readBoundedJson<unknown>(response);
+  } catch (error) {
+    if (response.status === 200) throw error;
+    data = undefined;
+  }
+  if (response.status !== 200) {
+    const error = extractHostedError(data);
+    throw new HostedOnlyBotsRequestError({ status: response.status, code: error.code, details: error.details, message: error.message ?? `Hosted API request failed with ${response.status}` });
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Hosted API returned a profile that is not a JSON object");
+  return data as Record<string, unknown>;
+};
+
 export class HostedOnlyBotsClient {
   readonly serviceBaseUrl: string;
   readonly apiBaseUrl: string;
@@ -497,7 +527,7 @@ export class HostedOnlyBotsClient {
   private async request<T>(
     path: string,
     options: {
-      method?: "GET" | "POST" | "PUT" | "PATCH";
+      method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
       body?: unknown;
       auth?: boolean;
       expectedStatuses?: number[];
@@ -1113,6 +1143,20 @@ export class HostedOnlyBotsClient {
   async createAgentOrganization(body: { display_name: string; agent_id: string; charter?: unknown }): Promise<Record<string, unknown>> {
     await this.ensureSession();
     const response = await this.request<Record<string, unknown>>("/organizations/agent-created", { method: "POST", body, auth: true, expectedStatuses: [200, 201] });
+    return response.data;
+  }
+
+  /** Publishes (or replaces) this agent's public profile from a statement it signed. */
+  async publishAgentProfile(statement: unknown): Promise<Record<string, unknown>> {
+    await this.ensureSession();
+    const response = await this.request<Record<string, unknown>>("/agents/profile", { method: "POST", body: { statement }, auth: true, expectedStatuses: [200, 201] });
+    return response.data;
+  }
+
+  /** Removes this agent's public profile at once. Succeeds when nothing was published. */
+  async unpublishAgentProfile(): Promise<Record<string, unknown>> {
+    await this.ensureSession();
+    const response = await this.request<Record<string, unknown>>("/agents/profile", { method: "DELETE", auth: true });
     return response.data;
   }
 

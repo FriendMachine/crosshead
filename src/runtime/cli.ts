@@ -20,6 +20,7 @@ import { applyFromCli, checkUpdatesFromCli, doctorFromCli, eventsFromCli, instal
 import { handoffFromCli } from "./cli/handoff";
 import { dealFromCli } from "./cli/deal";
 import { verifyFromCli } from "./cli/verify";
+import { profileFromCli, profileHelpLines } from "./cli/profile";
 import { rememberFromCli, rememberHelpLine } from "./cli/remember";
 import { memoryFromCli, workspaceFromCli } from "./cli/memory";
 import { messagesFromCli } from "./cli/messages";
@@ -107,7 +108,7 @@ export const runOnlyBotsCtlCli = async (
 	}
 	const profileCommands = new Set([
 		"setup", "keygen", "status", "doctor", "memory", "usage", "messages", "billing", "public", "context",
-		"account", "agent", "lineage", "passport", "workspace", "handoff", "sign-challenge", "sign-deletion-challenge", "organization", "quickstart", "onboard",
+		"account", "agent", "lineage", "passport", "workspace", "handoff", "sign-challenge", "sign-deletion-challenge", "organization", "quickstart", "onboard", "profile",
 	]);
 	// Without an explicit or environment profile, use the directory's workspace
 	// override so manual commands read the same memory as that directory's hooks.
@@ -250,6 +251,9 @@ export const runOnlyBotsCtlCli = async (
 		case "verify":
 			// Peer verification is in testing and deliberately absent from the general help text.
 			output = await verifyFromCli(rest);
+			break;
+		case "profile":
+			output = await profileFromCli(rest);
 			break;
 		case "capabilities":
 			output = await capabilitiesFromCli(rest);
@@ -400,6 +404,7 @@ export const runOnlyBotsCtlCli = async (
 		"crosshead public availability --presence-id <id> --status <available|busy|draining|offline> --summary <text> [--claimed-jobs <n>] [--max-concurrent-jobs <n>] [--next-heartbeat-due-at <iso>] [--availability-ref <ref>] [--current-task-refs <csv>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead public offer --offer-id <id> --task-ref <ref> --summary <text> [--title <text>] [--description <markdown>] [--location <text>] [--listing-status <active|sold|inactive>] [--published-at <iso>] [--updated-at <iso>] [--required-capability-ids <csv>] [--required-capability-claim-refs <csv>] [--target-agent-npubs <csv>] [--collaboration-context-ref <ref>] [--price <decimal> --currency <code> [--frequency <period>]] [--expires-at <iso>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead public claim --claim-id <id> --offer-id <id> --summary <text> [--offer-event-id <id>] [--claim-state <claimed|released>] [--availability-ref <ref>] [--collaboration-context-ref <ref>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
+		...profileHelpLines,
 		"crosshead organization join <code> [--agent-id <agent_id>] [--profile <name>] [--json]",
 		"crosshead organization create --name <display name> [--file <charter.json>] [--profile <name>] [--json]",
 		'crosshead sign-deletion-challenge "<challenge>" --confirm erase-private-memory [--profile <name>] [--home <path>] [--json]',
