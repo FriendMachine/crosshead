@@ -93,6 +93,8 @@ export type PublicAgentProfileVerification = {
 	/** References served without a full receipt: their counts and contents are the server's word, not checked. */
 	referencesUnverifiable: number;
 	errors: string[];
+	/** Not failures, but things a reader should know: duplicates counted once, full receipts missing despite the opt-in. */
+	warnings: string[];
 	notes: string[];
 };
 
@@ -104,7 +106,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
  * Counts and references without full receipts are server assertions; the result says so rather than vouching for them.
  */
 export const verifyPublicAgentProfile = async (document: unknown, expectedNpub: string): Promise<PublicAgentProfileVerification> => {
-	const result: PublicAgentProfileVerification = { npub: expectedNpub, statementValid: false, receiptsVerified: 0, referencesUnverifiable: 0, errors: [], notes: [] };
+	const result: PublicAgentProfileVerification = { npub: expectedNpub, statementValid: false, receiptsVerified: 0, referencesUnverifiable: 0, errors: [], warnings: [], notes: [] };
 	if (!isRecord(document)) {
 		result.errors.push("profile is not a JSON object");
 		return result;
@@ -120,6 +122,9 @@ export const verifyPublicAgentProfile = async (document: unknown, expectedNpub: 
 		}
 	}
 	const references = Array.isArray(document.receipts) ? document.receipts : [];
+	// A receipt is identified by its signer and id; one served twice is verified, but counted once.
+	const verifiedKeys = new Set<string>();
+	let duplicates = 0;
 	if (!Array.isArray(document.receipts)) result.errors.push("profile.receipts must be an array");
 	for (const [index, raw] of references.entries()) {
 		if (!isRecord(raw)) {
@@ -145,10 +150,25 @@ export const verifyPublicAgentProfile = async (document: unknown, expectedNpub: 
 			|| receipt.signedAt !== raw.signedAt || receipt.payloadHash !== raw.payloadHash) {
 			problems.push("does not match its reference (id, type, signer, signedAt or payloadHash)");
 		}
-		if (problems.length > 0) result.errors.push(`${label} ${problems.join("; ")}`);
-		else result.receiptsVerified += 1;
+		if (problems.length > 0) {
+			result.errors.push(`${label} ${problems.join("; ")}`);
+			continue;
+		}
+		const key = `${receipt.signedByNpub}\u0000${receipt.receiptId}`;
+		if (verifiedKeys.has(key)) {
+			duplicates += 1;
+			continue;
+		}
+		verifiedKeys.add(key);
+		result.receiptsVerified += 1;
 	}
-	if (result.referencesUnverifiable > 0) {
+	if (duplicates > 0) {
+		result.warnings.push(`${duplicates} full receipt(s) appeared more than once (same signer and receipt id) and were counted once.`);
+	}
+	const optedIn = result.statementValid && (document.statement as AgentProfileStatement).includeReceipts === true;
+	if (result.referencesUnverifiable > 0 && optedIn) {
+		result.warnings.push(`The agent's signed statement publishes full receipts, but ${result.referencesUnverifiable} receipt reference(s) came without one; those references cannot be verified and are the server's word.`);
+	} else if (result.referencesUnverifiable > 0) {
 		result.notes.push(`${result.referencesUnverifiable} receipt reference(s) came without the full receipt; the agent did not publish full receipts, so those references and the counts are the server's word.`);
 	}
 	result.notes.push("Counts are computed by the server from stored receipts and settlements; only full receipts can be checked offline.");

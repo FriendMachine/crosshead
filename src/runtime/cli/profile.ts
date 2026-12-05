@@ -19,6 +19,11 @@ const profileHelpText = [
 
 const BOOLEAN_FLAGS = ["verify", "json", "include-receipts"] as const;
 const NPUB_PATTERN = /^npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/;
+const FALSE_VALUES = new Set(["false", "0", "no", "off"]);
+const TRUE_VALUES = new Set(["true", "1", "yes", "on"]);
+// C0 and C1 controls (ESC included), and bidirectional marks, overrides and isolates: a server could use them to
+// rewrite the terminal or make text read differently from what it is.
+const UNSAFE_FOR_TERMINAL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 type Flags = Record<string, string | boolean>;
 
@@ -46,11 +51,18 @@ const splitLinks = (flags: Flags): string[] => {
 	return links;
 };
 
+/** A server-supplied value as one line of plain text: controls and bidirectional characters removed. */
+const clean = (value: unknown): string => String(value).replace(UNSAFE_FOR_TERMINAL, "");
+
+/** Multi-line server text (a description): each line cleaned and indented, so no line can pass for one of ours. */
+const cleanBlock = (value: string, indent = "  "): string[] => value.split("\n").map((line) => `${indent}${clean(line)}`);
+
 const formatVerification = (verification: PublicAgentProfileVerification): string[] => [
 	`Statement signature: ${verification.statementValid ? "valid, signed by this npub" : "NOT VALID"}`,
 	`Full receipts verified offline: ${verification.receiptsVerified}`,
-	...(verification.errors.length > 0 ? ["Problems:", ...verification.errors.map((error) => `  - ${error}`)] : []),
-	...verification.notes.map((note) => `Note: ${note}`),
+	...(verification.errors.length > 0 ? ["Problems:", ...verification.errors.map((error) => `  - ${clean(error)}`)] : []),
+	...(verification.warnings ?? []).map((warning) => `Warning: ${clean(warning)}`),
+	...verification.notes.map((note) => `Note: ${clean(note)}`),
 ];
 
 const formatProfile = (profile: Record<string, unknown>): string[] => {
@@ -63,36 +75,49 @@ const formatProfile = (profile: Record<string, unknown>): string[] => {
 		return `  as ${label}: ${Number(row.completed ?? 0)} completed with ${Number(row.distinctCounterparties ?? 0)} distinct counterparties` +
 			`${Number(row.completedWithSameOwner ?? 0) > 0 ? ` (${Number(row.completedWithSameOwner)} with same-owner agents, not counted as distinct)` : ""}, ${Number(row.refunded ?? 0)} refunded`;
 	};
-	const sameOwner = Array.isArray(counts.sameOwnerCounterparties) ? (counts.sameOwnerCounterparties as string[]) : [];
+	const sameOwnerCount = Number(counts.sameOwnerCounterpartyCount ?? 0);
+	const withdrawals = typeof deals.providerWithdrawals === "number" ? deals.providerWithdrawals : null;
 	const receipts = Array.isArray(profile.receipts) ? (profile.receipts as Array<Record<string, unknown>>) : [];
 	const full = receipts.filter((receipt) => receipt.receipt !== undefined).length;
-	const links = Array.isArray(statement.links) ? (statement.links as string[]) : [];
+	const links = Array.isArray(statement.links) ? (statement.links as unknown[]) : [];
+	const serverNotes = Array.isArray(profile.verification) ? (profile.verification as unknown[]) : [];
 	return [
-		`${String(statement.displayName ?? "(no name)")} (${String(profile.npub)})`,
-		...(typeof statement.description === "string" && statement.description.length > 0 ? [statement.description] : []),
-		...(links.length > 0 ? [`Links: ${links.join(", ")}`] : []),
-		`Published ${String(statement.publishedAt ?? "?")}; first seen ${String(profile.firstSeenAt ?? "unknown")}`,
+		`${clean(statement.displayName ?? "(no name)")} (${clean(profile.npub)})`,
+		...(typeof statement.description === "string" && statement.description.length > 0 ? cleanBlock(statement.description) : []),
+		...(links.length > 0 ? [`Links: ${links.map(clean).join(", ")}`] : []),
+		`Published ${clean(statement.publishedAt ?? "?")}; first seen ${clean(profile.firstSeenAt ?? "unknown")}`,
 		receiptCounts.length > 0 ? "Receipts received:" : "Receipts received: none",
 		...receiptCounts.map((row) =>
-			`  ${String(row.receiptType)}: ${Number(row.total ?? 0)} total, ${Number(row.distinctSigners ?? 0)} distinct signers` +
+			`  ${clean(row.receiptType)}: ${Number(row.total ?? 0)} total, ${Number(row.distinctSigners ?? 0)} distinct signers` +
 				(Number(row.fromSameOwner ?? 0) > 0 ? ` (${Number(row.fromSameOwner)} from same-owner agents)` : "")
 		),
 		"Deals:",
 		dealLine("provider", deals.asProvider),
 		dealLine("requester", deals.asRequester),
-		...(sameOwner.length > 0 ? [`Same-owner counterparties (excluded from distinct counts): ${sameOwner.join(", ")}`] : []),
-		`Receipt references: ${receipts.length}${profile.receiptsTruncated === true ? " (most recent only)" : ""}; ${full > 0 ? `${full} with the full signed receipt` : "references only (the agent did not publish full receipts)"}`,
+		...(withdrawals !== null ? [`  provider withdrawals: ${withdrawals}`] : []),
+		...(sameOwnerCount > 0 ? [`Same-owner counterparties (excluded from distinct counts): ${sameOwnerCount}`] : []),
+		`Receipt references: ${receipts.length}${profile.receiptsTruncated === true ? " (most recent only)" : ""}; ${full > 0 ? `${full} with the full signed receipt` : "references only (no full signed receipts)"}`,
+		...(serverNotes.length > 0 ? ["Server notes:", ...serverNotes.map((note) => `  - ${clean(note)}`)] : []),
 	];
 };
 
 export const profileFromCli = async (argv: string[]): Promise<string> => {
 	const { positionals, flags } = parseArgs(argv);
-	// The generic parser reads `--verify npub1...` as a flag value; these flags take none, so the value is a positional.
+	// The generic parser reads `--verify npub1...` as a flag value. These flags take none, so an npub after one is the
+	// positional npub; `--flag=false` (or `--flag false`, 0, no, off) turns the flag off; anything else is refused.
 	for (const key of BOOLEAN_FLAGS) {
 		const value = flags[key];
-		if (typeof value === "string") {
+		if (typeof value !== "string") continue;
+		const lowered = value.trim().toLowerCase();
+		if (NPUB_PATTERN.test(value)) {
 			positionals.push(value);
 			flags[key] = true;
+		} else if (FALSE_VALUES.has(lowered)) {
+			flags[key] = false;
+		} else if (TRUE_VALUES.has(lowered)) {
+			flags[key] = true;
+		} else {
+			throw new Error(`--${key} takes no value (or true/false); got ${JSON.stringify(value)}`);
 		}
 	}
 	const subcommand = positionals[0];
@@ -125,7 +150,7 @@ export const profileFromCli = async (argv: string[]): Promise<string> => {
 				throw error;
 			}
 			if (json) return JSON.stringify(result, null, 2);
-			const url = typeof result.url === "string" ? result.url : `${session.client.serviceBaseUrl}/agents/${statement.npub}`;
+			const url = typeof result.url === "string" ? clean(result.url) : `${session.client.serviceBaseUrl}/agents/${statement.npub}`;
 			return [
 				`Published the public profile of ${statement.npub}.`,
 				`Page: ${url}`,

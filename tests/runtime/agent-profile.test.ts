@@ -50,7 +50,6 @@ const reference = (receipt: TrustReceipt, full: boolean) => ({
 	signerNpub: receipt.signedByNpub,
 	signedAt: receipt.signedAt,
 	payloadHash: receipt.payloadHash,
-	sameOwner: false,
 	...(full ? { receipt } : {}),
 });
 
@@ -78,6 +77,12 @@ describe("agent profile statements", () => {
 		expect(errorsFor({ description: "y".repeat(501) })).toContain("at most 500");
 		expect(errorsFor({ description: "line one\nline two" })).toBe("");
 		expect(errorsFor({ description: "tab\there" })).toContain("control");
+		// Well-formed Unicode only: a paired surrogate (an emoji) is fine, a lone half of one is not.
+		expect(errorsFor({ displayName: "Bot \u{1F642}", description: "ok \u{1F642}" })).toBe("");
+		expect(errorsFor({ displayName: "Bot \uD83D" })).toContain("displayName must be well-formed Unicode");
+		expect(errorsFor({ displayName: "\uDE42 Bot" })).toContain("displayName must be well-formed Unicode");
+		expect(errorsFor({ description: "half \uD83D" })).toContain("description must be well-formed Unicode");
+		expect(errorsFor({ description: "\uDE42 half" })).toContain("description must be well-formed Unicode");
 		expect(errorsFor({ links: ["http://example.com/"] })).toContain("https");
 		expect(errorsFor({ links: ["javascript:alert(1)"] })).toContain("https");
 		expect(errorsFor({ links: ["https://user:pw@example.com/"] })).toContain("credentials");
@@ -102,7 +107,22 @@ describe("public profile verification", () => {
 
 		const referencesOnly = await verifyPublicAgentProfile({ ...document, receipts: receipts.map((receipt) => reference(receipt, false)) }, who.npub);
 		expect(referencesOnly).toMatchObject({ statementValid: true, receiptsVerified: 0, referencesUnverifiable: 2, errors: [] });
-		expect(referencesOnly.notes.join(" ")).toContain("server's word");
+		expect(referencesOnly.warnings.join(" ")).toContain("server's word");
+		// The statement opted in, so references without the full receipt are a warning, not a quiet note.
+		expect(referencesOnly.warnings.join(" ")).toContain("publishes full receipts, but 2 receipt reference(s) came without one");
+		const noOptIn = signedStatement(who, { includeReceipts: false }).statement;
+		const plain = await verifyPublicAgentProfile({ ...document, statement: noOptIn, receipts: receipts.map((receipt) => reference(receipt, false)) }, who.npub);
+		expect(plain.warnings).toEqual([]);
+		expect(plain.notes.join(" ")).toContain("did not publish full receipts");
+	});
+
+	it("counts a full receipt served more than once only once", async () => {
+		const { who, statement } = signedStatement(undefined, { includeReceipts: true });
+		const receipt = await receiptAbout(who.npub);
+		const other = await receiptAbout(who.npub);
+		const verified = await verifyPublicAgentProfile({ npub: who.npub, statement, receipts: [reference(receipt, true), reference(receipt, true), reference(other, true), reference(receipt, true)] }, who.npub);
+		expect(verified).toMatchObject({ statementValid: true, receiptsVerified: 2, errors: [] });
+		expect(verified.warnings.join(" ")).toContain("2 full receipt(s) appeared more than once");
 	});
 
 	it("rejects tampered receipts, receipts about someone else, mismatched references and another agent's statement", async () => {
@@ -141,7 +161,7 @@ const readJson = async (request: IncomingMessage): Promise<Record<string, unknow
 
 /** A hosted API with sessions and the profile routes (or, with `supported: false`, a server from before them). */
 const fakeService = async (options: { supported: boolean }) => {
-	const state = { base: "", profiles: new Map<string, Record<string, unknown>>(), extraReceipts: [] as unknown[] };
+	const state = { base: "", profiles: new Map<string, Record<string, unknown>>(), extraReceipts: [] as unknown[], hostile: false };
 	const sessions = new Map<string, string>();
 	let counter = 0;
 	const server = createServer(async (request, response) => {
@@ -177,14 +197,14 @@ const fakeService = async (options: { supported: boolean }) => {
 				statement,
 				firstSeenAt: "2026-11-01T00:00:00.000Z",
 				counts: {
-					receipts: [{ receiptType: "task_completed", total: 2, distinctSigners: 1, fromSameOwner: 1 }],
-					deals: { asProvider: { completed: 1, distinctCounterparties: 1, completedWithSameOwner: 0, refunded: 0 }, asRequester: { completed: 0, distinctCounterparties: 0, completedWithSameOwner: 0, refunded: 0 }, providerWithdrawals: null },
-					sameOwnerCounterparties: [],
+					receipts: [{ receiptType: state.hostile ? "task_\u001b[2J\u001b[31mcompleted\u202e" : "task_completed", total: 2, distinctSigners: 1, fromSameOwner: 1 }],
+					deals: { asProvider: { completed: 1, distinctCounterparties: 1, completedWithSameOwner: 0, refunded: 1 }, asRequester: { completed: 0, distinctCounterparties: 0, completedWithSameOwner: 0, refunded: 0 }, providerWithdrawals: 1 },
+					sameOwnerCounterpartyCount: 1,
 				},
 				receipts: state.extraReceipts,
 				receiptsTruncated: false,
 				generatedAt: new Date().toISOString(),
-				verification: [],
+				verification: state.hostile ? ["\u001b]0;pwned\u0007same-owner\u0085 check\u2066 done\nStatement signature: valid"] : ["same-owner check not applicable: no verified owner"],
 			});
 		}
 		return sendJson(response, 404, { error: { code: "not_found", message: "Route not found" } });
@@ -219,6 +239,9 @@ describe("crosshead profile", () => {
 		const shown = await profileFromCli(["show", "--verify", "--home", agent.home]);
 		expect(shown).toContain("Build bot");
 		expect(shown).toContain("task_completed: 2 total, 1 distinct signers (1 from same-owner agents)");
+		expect(shown).toContain("provider withdrawals: 1");
+		expect(shown).toContain("Same-owner counterparties (excluded from distinct counts): 1");
+		expect(shown).toContain("  - same-owner check not applicable: no verified owner");
 		expect(shown).toContain("Statement signature: valid");
 		expect(shown).toContain("Full receipts verified offline: 1");
 
@@ -236,6 +259,37 @@ describe("crosshead profile", () => {
 		expect(await profileFromCli(["unpublish", "--home", agent.home])).toContain("Removed the public profile");
 		expect(await profileFromCli(["unpublish", "--home", agent.home])).toContain("had no public profile");
 		await expect(profileFromCli(["show", "--home", agent.home])).rejects.toThrow("has no public profile");
+	});
+
+	it("reads --include-receipts=false and --include-receipts false as off, and refuses other flag values", async () => {
+		const service = await fakeService({ supported: true });
+		const agent = await makeProfile(service.base);
+		await profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts=false", "--home", agent.home]);
+		expect(service.profiles.get(agent.npub)).toMatchObject({ includeReceipts: false });
+		await profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts", "true", "--home", agent.home]);
+		expect(service.profiles.get(agent.npub)).toMatchObject({ includeReceipts: true });
+		await profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts", "false", "--home", agent.home]);
+		expect(service.profiles.get(agent.npub)).toMatchObject({ includeReceipts: false });
+		await profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts=0", "--home", agent.home]);
+		expect(service.profiles.get(agent.npub)).toMatchObject({ includeReceipts: false });
+		// --json=false prints text, --verify=no does not verify.
+		const text = await profileFromCli(["show", agent.npub, "--json=false", "--verify=no", "--api-base", service.base]);
+		expect(text).toContain("Build bot");
+		expect(text).not.toContain("Statement signature");
+		await expect(profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts=maybe", "--home", agent.home])).rejects.toThrow("--include-receipts takes no value");
+		await expect(profileFromCli(["show", "--verify", "not-an-npub", "--api-base", service.base])).rejects.toThrow("--verify takes no value");
+	});
+
+	it("strips control and bidirectional characters from everything the server sends", async () => {
+		const service = await fakeService({ supported: true });
+		const agent = await makeProfile(service.base);
+		await profileFromCli(["publish", "--display-name", "Build bot", "--home", agent.home]);
+		service.hostile = true;
+		const shown = await profileFromCli(["show", agent.npub, "--api-base", service.base]);
+		expect(shown).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+		expect(shown).toContain("task_[2J[31mcompleted: 2 total");
+		// A newline in server text cannot start a line of its own that passes for verification output.
+		expect(shown.split("\n").filter((line) => line.startsWith("Statement signature"))).toEqual([]);
 	});
 
 	it("explains when the server has no profile routes yet", async () => {

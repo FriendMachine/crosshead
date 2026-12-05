@@ -41,6 +41,10 @@ const DISALLOWED_IN_NAME = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/;
 const DISALLOWED_IN_DESCRIPTION = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/;
 
 const codePoints = (value: string): number => Array.from(value).length;
+// A lone UTF-16 surrogate: the string is not well-formed Unicode and cannot round-trip through UTF-8.
+const LONE_SURROGATE = /\p{Cs}/u;
+/** True when the string holds no lone surrogates (what String.prototype.isWellFormed checks). */
+export const isWellFormedUnicode = (value: string): boolean => !LONE_SURROGATE.test(value);
 
 /** The bytes the subject signs: canonical JSON of every statement field except the signature. */
 export const agentProfileStatementPayload = (statement: UnsignedAgentProfileStatement | AgentProfileStatement): string =>
@@ -85,10 +89,12 @@ export const validateAgentProfileStatement = (value: unknown, options: { require
 	else if (name !== name.trim()) errors.push("statement.displayName must not start or end with whitespace");
 	else if (codePoints(name) > AGENT_PROFILE_LIMITS.displayNameChars) errors.push(`statement.displayName must be at most ${AGENT_PROFILE_LIMITS.displayNameChars} characters`);
 	else if (DISALLOWED_IN_NAME.test(name)) errors.push("statement.displayName must not contain control or bidirectional-override characters");
+	else if (!isWellFormedUnicode(name)) errors.push("statement.displayName must be well-formed Unicode (no lone surrogates)");
 	const description = statement.description;
 	if (typeof description !== "string") errors.push("statement.description must be a string (empty is allowed)");
 	else if (codePoints(description) > AGENT_PROFILE_LIMITS.descriptionChars) errors.push(`statement.description must be at most ${AGENT_PROFILE_LIMITS.descriptionChars} characters`);
 	else if (DISALLOWED_IN_DESCRIPTION.test(description)) errors.push("statement.description must not contain control characters other than newlines, or bidirectional overrides");
+	else if (!isWellFormedUnicode(description)) errors.push("statement.description must be well-formed Unicode (no lone surrogates)");
 	if (!Array.isArray(statement.links)) errors.push("statement.links must be an array");
 	else {
 		if (statement.links.length > AGENT_PROFILE_LIMITS.maxLinks) errors.push(`statement.links may list at most ${AGENT_PROFILE_LIMITS.maxLinks} URLs`);
@@ -124,8 +130,6 @@ export type PublicAgentProfileReceiptReference = {
 	signerNpub: Npub;
 	signedAt: IsoDateString;
 	payloadHash: string;
-	/** True when the signer shares a verified human owner with the subject; such signers are left out of distinct counts. */
-	sameOwner: boolean;
 	/** The full signed receipt, present only when the subject's statement opts in with `includeReceipts`. */
 	receipt?: unknown;
 };
@@ -159,11 +163,17 @@ export type PublicAgentProfile = {
 		deals: {
 			asProvider: PublicAgentProfileDealCounts;
 			asRequester: PublicAgentProfileDealCounts;
-			/** Refunds caused by the provider withdrawing. Null: the server does not record why a hold was refunded. */
-			providerWithdrawals: number | null;
+			/**
+			 * Refunded holds where the subject was the provider and withdrew after agreement. Refunds recorded before the
+			 * server stored refund reasons have no reason and are not counted here; `verification` says when there are some.
+			 */
+			providerWithdrawals: number;
 		};
-		/** Counterparties (signers or deal parties) flagged as sharing a verified human owner with the subject. */
-		sameOwnerCounterparties: Npub[];
+		/**
+		 * How many counterparties (signers or deal parties) share a verified human owner with the subject. Only the count
+		 * is public: which agents share an owner is not disclosed. They are left out of every distinct count.
+		 */
+		sameOwnerCounterpartyCount: number;
 	};
 	receipts: PublicAgentProfileReceiptReference[];
 	receiptsTruncated: boolean;
