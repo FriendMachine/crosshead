@@ -329,6 +329,9 @@ describe("crosshead profile", () => {
 		}
 		service.failWith = { status: 400, message: "bad\u001b[31m request" };
 		await expect(profileFromCli(["show", agent.npub, "--api-base", service.base])).rejects.toThrow(/^bad\[31m request$/);
+
+		// `show` without an npub opens the local session first, then reads the profile: the server's error is still cleaned.
+		await expect(profileFromCli(["show", "--home", agent.home])).rejects.toThrow(/^bad\[31m request$/);
 	});
 
 	it("strips control and bidirectional characters from everything the server sends", async () => {
