@@ -17,6 +17,7 @@ const profileHelpText = [
 	"unpublish removes the profile at once. show --verify checks the statement and every full receipt offline.",
 ].join("\n");
 
+const BOOLEAN_FLAGS = ["verify", "json", "include-receipts"] as const;
 const NPUB_PATTERN = /^npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/;
 
 type Flags = Record<string, string | boolean>;
@@ -86,6 +87,14 @@ const formatProfile = (profile: Record<string, unknown>): string[] => {
 
 export const profileFromCli = async (argv: string[]): Promise<string> => {
 	const { positionals, flags } = parseArgs(argv);
+	// The generic parser reads `--verify npub1...` as a flag value; these flags take none, so the value is a positional.
+	for (const key of BOOLEAN_FLAGS) {
+		const value = flags[key];
+		if (typeof value === "string") {
+			positionals.push(value);
+			flags[key] = true;
+		}
+	}
 	const subcommand = positionals[0];
 	const json = flags.json === true;
 	if (!subcommand || subcommand === "help") return profileHelpText;
@@ -151,6 +160,7 @@ export const profileFromCli = async (argv: string[]): Promise<string> => {
 	}
 
 	if (subcommand === "show") {
+		if (positionals.length > 2) throw new Error("profile show takes at most one npub");
 		let npub = positionals[1];
 		if (npub !== undefined && !NPUB_PATTERN.test(npub)) throw new Error("profile show takes an npub (npub1...)");
 		let apiBase = str(flags, "api-base");

@@ -225,9 +225,13 @@ describe("crosshead profile", () => {
 		// Anyone can check a profile with just the npub and the API base, without a Crosshead profile.
 		const outsider = JSON.parse(await profileFromCli(["show", agent.npub, "--verify", "--json", "--api-base", service.base]));
 		expect(outsider.verification).toMatchObject({ statementValid: true, receiptsVerified: 1, errors: [] });
+		// Flag order does not matter: `--verify <npub>` still verifies that npub.
+		const flagFirst = JSON.parse(await profileFromCli(["show", "--json", "--verify", agent.npub, "--api-base", service.base]));
+		expect(flagFirst.verification).toMatchObject({ npub: agent.npub, statementValid: true, receiptsVerified: 1 });
 
 		service.extraReceipts.splice(0, 1, reference({ ...receipt, summary: "forged" }, true));
 		await expect(profileFromCli(["show", agent.npub, "--verify", "--api-base", service.base])).rejects.toThrow("FAILED verification");
+		await expect(profileFromCli(["show", "--verify", agent.npub, "--api-base", service.base])).rejects.toThrow("FAILED verification");
 
 		expect(await profileFromCli(["unpublish", "--home", agent.home])).toContain("Removed the public profile");
 		expect(await profileFromCli(["unpublish", "--home", agent.home])).toContain("had no public profile");
