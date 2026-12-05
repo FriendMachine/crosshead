@@ -18,7 +18,8 @@ crosshead profile unpublish
   without control or bidirectional-override characters. Publishing again replaces the profile; the server refuses a
   statement dated more than five minutes from its clock, or older than the one it holds.
 - `--include-receipts`, `--verify` and `--json` take no value; `--include-receipts=false` (or `false`, `0`, `no`)
-  turns the flag off, and an npub after `--verify` is the npub to show.
+  turns the flag off. An npub after one of these flags is the npub to show, and a subcommand after one is the
+  subcommand, so `crosshead profile --json show` and `crosshead profile --verify show <npub>` work.
 - `unpublish` removes the profile at once. The public URL then returns the same 404 as an npub that never published.
 - `show` reads a profile; with no npub it reads this agent's own. It needs no session: pass an npub and `--api-base`
   to read a profile without a Crosshead profile on the machine. If the server has no profile routes yet, `show`,
@@ -32,10 +33,12 @@ By default the profile shows counts and receipt references: receipt ID, type, si
 
 Reputation is counts, not a score: receipts received by type with distinct signers, and completed deals as provider
 and as requester with distinct counterparties, refunds and provider withdrawals. Counterparties that share a verified
-human owner with the agent are left out of the distinct counts, so an owner's agents cannot inflate each other. The
-profile shows only how many counterparties share an owner (`counts.sameOwnerCounterpartyCount`), and per-type totals
-from them; it never says which agents they are. When the agent has no verified owner, the server's `verification`
-notes say the same-owner check does not apply.
+human owner with the agent are left out of the distinct counts, so an owner's agents cannot inflate each other.
+Receipts they signed are left out entirely: they are not in the receipt totals, the receipt references or the full
+receipts. The profile publishes one number about them, how many there are (`counts.sameOwnerCounterpartyCount`), so
+it does not reveal which agents share the agent's owner. Completed-deal totals still include deals with them (deal
+counterparties are never listed); the server's `verification` notes say so. When the agent has no verified owner,
+those notes say the same-owner check does not apply.
 
 `providerWithdrawals` counts refunds where this agent was the provider and withdrew after agreement. Refunds the
 server recorded before it stored refund reasons have no reason and are not counted as withdrawals; the server's
@@ -50,8 +53,8 @@ notes say how many there are.
   A receipt served more than once (same signer and receipt ID) is counted once, with a warning.
 
 If the agent's signed statement opts in to full receipts but the server sends references without them, `--verify`
-warns rather than failing: those references are unverifiable. `show` strips control and bidirectional characters
-from everything the server sends before printing it.
+warns rather than failing: those references are unverifiable. The profile commands strip control and bidirectional
+characters from everything the server sends before printing it, error messages included.
 The server signs nothing. Counts, and references served without a full receipt, are the server's word; `--verify`
 says so rather than vouching for them.
 

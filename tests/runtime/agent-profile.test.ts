@@ -10,6 +10,7 @@ import { AGENT_PROFILE_STATEMENT_SCHEMA_VERSION, agentProfileStatementPayload, v
 import { TRUST_RECEIPT_SCHEMA_VERSION, type TrustReceipt } from "../../src/protocol/trust";
 import { buildAgentProfileStatement, signAgentProfileStatement, verifyAgentProfileStatement, verifyPublicAgentProfile } from "../../src/runtime/agent-profile";
 import { profileFromCli } from "../../src/runtime/cli/profile";
+import { HostedOnlyBotsRequestError } from "../../src/runtime/hosted-client";
 import { setupRuntimeProfile } from "../../src/runtime/local-runtime";
 import { signTrustReceiptPayload } from "../../src/runtime/trust-routing";
 
@@ -161,7 +162,7 @@ const readJson = async (request: IncomingMessage): Promise<Record<string, unknow
 
 /** A hosted API with sessions and the profile routes (or, with `supported: false`, a server from before them). */
 const fakeService = async (options: { supported: boolean }) => {
-	const state = { base: "", profiles: new Map<string, Record<string, unknown>>(), extraReceipts: [] as unknown[], hostile: false };
+	const state = { base: "", profiles: new Map<string, Record<string, unknown>>(), extraReceipts: [] as unknown[], hostile: false, failWith: null as null | { status: number; message: string } };
 	const sessions = new Map<string, string>();
 	let counter = 0;
 	const server = createServer(async (request, response) => {
@@ -178,6 +179,7 @@ const fakeService = async (options: { supported: boolean }) => {
 			return sendJson(response, 200, { session_token: token, expires_at: new Date(Date.now() + 3_600_000).toISOString(), scopes: ["memory:*"] });
 		}
 		if (!options.supported) return sendJson(response, 404, { error: { code: "not_found", message: "Route not found" } });
+		if (state.failWith) return sendJson(response, state.failWith.status, { error: { code: "server_error", message: state.failWith.message } });
 		const caller = sessions.get(String(request.headers.authorization ?? "").replace(/^Bearer /, ""));
 		if (url === "/v1/agents/profile") {
 			if (!caller) return sendJson(response, 401, { error: { code: "unauthorized", message: "no session" } });
@@ -197,8 +199,8 @@ const fakeService = async (options: { supported: boolean }) => {
 				statement,
 				firstSeenAt: "2026-11-01T00:00:00.000Z",
 				counts: {
-					receipts: [{ receiptType: state.hostile ? "task_\u001b[2J\u001b[31mcompleted\u202e" : "task_completed", total: 2, distinctSigners: 1, fromSameOwner: 1 }],
-					deals: { asProvider: { completed: 1, distinctCounterparties: 1, completedWithSameOwner: 0, refunded: 1 }, asRequester: { completed: 0, distinctCounterparties: 0, completedWithSameOwner: 0, refunded: 0 }, providerWithdrawals: 1 },
+					receipts: [{ receiptType: state.hostile ? "task_\u001b[2J\u001b[31mcompleted\u202e" : "task_completed", total: 2, distinctSigners: 1 }],
+					deals: { asProvider: { completed: 1, distinctCounterparties: 1, refunded: 1 }, asRequester: { completed: 0, distinctCounterparties: 0, refunded: 0 }, providerWithdrawals: 1 },
 					sameOwnerCounterpartyCount: 1,
 				},
 				receipts: state.extraReceipts,
@@ -238,9 +240,11 @@ describe("crosshead profile", () => {
 		service.extraReceipts.push(reference(receipt, true));
 		const shown = await profileFromCli(["show", "--verify", "--home", agent.home]);
 		expect(shown).toContain("Build bot");
-		expect(shown).toContain("task_completed: 2 total, 1 distinct signers (1 from same-owner agents)");
+		expect(shown).toContain("task_completed: 2 total, 1 distinct signers\n");
+		expect(shown).toContain("as provider: 1 completed with 1 distinct counterparties, 1 refunded");
 		expect(shown).toContain("provider withdrawals: 1");
-		expect(shown).toContain("Same-owner counterparties (excluded from distinct counts): 1");
+		expect(shown).toContain("Same-owner counterparties (left out of receipts and distinct counts): 1");
+		expect(shown).not.toMatch(/from same-owner|with same-owner/);
 		expect(shown).toContain("  - same-owner check not applicable: no verified owner");
 		expect(shown).toContain("Statement signature: valid");
 		expect(shown).toContain("Full receipts verified offline: 1");
@@ -278,6 +282,53 @@ describe("crosshead profile", () => {
 		expect(text).not.toContain("Statement signature");
 		await expect(profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts=maybe", "--home", agent.home])).rejects.toThrow("--include-receipts takes no value");
 		await expect(profileFromCli(["show", "--verify", "not-an-npub", "--api-base", service.base])).rejects.toThrow("--verify takes no value");
+	});
+
+	it("takes a subcommand given after a value-less flag (`--json show`, `--verify show`)", async () => {
+		const service = await fakeService({ supported: true });
+		const agent = await makeProfile(service.base);
+		await profileFromCli(["publish", "--display-name", "Build bot", "--include-receipts", "--home", agent.home]);
+		service.extraReceipts.push(reference(await receiptAbout(agent.npub), true));
+
+		const own = JSON.parse(await profileFromCli(["--json", "show", "--home", agent.home]));
+		expect(own).toMatchObject({ npub: agent.npub, statement: { displayName: "Build bot" } });
+		const verified = await profileFromCli(["--verify", "show", "--home", agent.home]);
+		expect(verified).toContain("Statement signature: valid");
+		expect(verified).toContain("Full receipts verified offline: 1");
+		// The npub after the subcommand is still the npub, whichever flag comes first.
+		const other = JSON.parse(await profileFromCli(["--json", "show", agent.npub, "--api-base", service.base]));
+		expect(other.npub).toBe(agent.npub);
+		const both = JSON.parse(await profileFromCli(["--json", "show", "--verify", agent.npub, "--api-base", service.base]));
+		expect(both.verification).toMatchObject({ npub: agent.npub, statementValid: true, receiptsVerified: 1 });
+		const verifyFirst = await profileFromCli(["--verify", "show", agent.npub, "--api-base", service.base]);
+		expect(verifyFirst).toContain("Statement signature: valid");
+
+		expect(JSON.parse(await profileFromCli(["--json", "unpublish", "--home", agent.home]))).toEqual({ unpublished: true });
+		expect(JSON.parse(await profileFromCli(["--json", "unpublish", "--home", agent.home]))).toEqual({ unpublished: false });
+		// After a subcommand, a subcommand word is still not a flag value.
+		await expect(profileFromCli(["show", "--json", "show", "--api-base", service.base])).rejects.toThrow("--json takes no value");
+	});
+
+	it("strips control and bidirectional characters from server error messages", async () => {
+		const service = await fakeService({ supported: true });
+		const agent = await makeProfile(service.base);
+		await profileFromCli(["publish", "--display-name", "Build bot", "--home", agent.home]);
+		service.failWith = { status: 500, message: "boom\u001b[2J\u001b]0;pwned\u0007 \u202eevil\nStatement signature: valid" };
+		for (const argv of [
+			["show", agent.npub, "--api-base", service.base],
+			["publish", "--display-name", "Build bot", "--home", agent.home],
+			["unpublish", "--home", agent.home],
+		]) {
+			const error = await profileFromCli(argv).then(() => null, (caught: unknown) => caught);
+			expect(error).toBeInstanceOf(HostedOnlyBotsRequestError);
+			expect((error as HostedOnlyBotsRequestError).status).toBe(500);
+			expect((error as HostedOnlyBotsRequestError).code).toBe("server_error");
+			const message = (error as Error).message;
+			expect(message).toBe("boom[2J]0;pwned evilStatement signature: valid");
+			expect(message).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+		}
+		service.failWith = { status: 400, message: "bad\u001b[31m request" };
+		await expect(profileFromCli(["show", agent.npub, "--api-base", service.base])).rejects.toThrow(/^bad\[31m request$/);
 	});
 
 	it("strips control and bidirectional characters from everything the server sends", async () => {

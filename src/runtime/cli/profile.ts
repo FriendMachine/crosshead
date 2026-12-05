@@ -18,6 +18,7 @@ const profileHelpText = [
 ].join("\n");
 
 const BOOLEAN_FLAGS = ["verify", "json", "include-receipts"] as const;
+const SUBCOMMANDS = new Set(["publish", "unpublish", "show"]);
 const NPUB_PATTERN = /^npub1[023456789acdefghjklmnpqrstuvwxyz]{58}$/;
 const FALSE_VALUES = new Set(["false", "0", "no", "off"]);
 const TRUE_VALUES = new Set(["true", "1", "yes", "on"]);
@@ -72,8 +73,7 @@ const formatProfile = (profile: Record<string, unknown>): string[] => {
 	const deals = (counts.deals ?? {}) as Record<string, Record<string, unknown> | number | null>;
 	const dealLine = (label: string, value: unknown): string => {
 		const row = (value ?? {}) as Record<string, unknown>;
-		return `  as ${label}: ${Number(row.completed ?? 0)} completed with ${Number(row.distinctCounterparties ?? 0)} distinct counterparties` +
-			`${Number(row.completedWithSameOwner ?? 0) > 0 ? ` (${Number(row.completedWithSameOwner)} with same-owner agents, not counted as distinct)` : ""}, ${Number(row.refunded ?? 0)} refunded`;
+		return `  as ${label}: ${Number(row.completed ?? 0)} completed with ${Number(row.distinctCounterparties ?? 0)} distinct counterparties, ${Number(row.refunded ?? 0)} refunded`;
 	};
 	const sameOwnerCount = Number(counts.sameOwnerCounterpartyCount ?? 0);
 	const withdrawals = typeof deals.providerWithdrawals === "number" ? deals.providerWithdrawals : null;
@@ -87,29 +87,50 @@ const formatProfile = (profile: Record<string, unknown>): string[] => {
 		...(links.length > 0 ? [`Links: ${links.map(clean).join(", ")}`] : []),
 		`Published ${clean(statement.publishedAt ?? "?")}; first seen ${clean(profile.firstSeenAt ?? "unknown")}`,
 		receiptCounts.length > 0 ? "Receipts received:" : "Receipts received: none",
-		...receiptCounts.map((row) =>
-			`  ${clean(row.receiptType)}: ${Number(row.total ?? 0)} total, ${Number(row.distinctSigners ?? 0)} distinct signers` +
-				(Number(row.fromSameOwner ?? 0) > 0 ? ` (${Number(row.fromSameOwner)} from same-owner agents)` : "")
-		),
+		...receiptCounts.map((row) => `  ${clean(row.receiptType)}: ${Number(row.total ?? 0)} total, ${Number(row.distinctSigners ?? 0)} distinct signers`),
 		"Deals:",
 		dealLine("provider", deals.asProvider),
 		dealLine("requester", deals.asRequester),
 		...(withdrawals !== null ? [`  provider withdrawals: ${withdrawals}`] : []),
-		...(sameOwnerCount > 0 ? [`Same-owner counterparties (excluded from distinct counts): ${sameOwnerCount}`] : []),
+		...(sameOwnerCount > 0 ? [`Same-owner counterparties (left out of receipts and distinct counts): ${sameOwnerCount}`] : []),
 		`Receipt references: ${receipts.length}${profile.receiptsTruncated === true ? " (most recent only)" : ""}; ${full > 0 ? `${full} with the full signed receipt` : "references only (no full signed receipts)"}`,
 		...(serverNotes.length > 0 ? ["Server notes:", ...serverNotes.map((note) => `  - ${clean(note)}`)] : []),
 	];
 };
 
 export const profileFromCli = async (argv: string[]): Promise<string> => {
+	try {
+		return await runProfileCommand(argv);
+	} catch (error) {
+		// A server error message is printed as is by the CLI: strip controls and bidirectional characters first, and keep
+		// the error class, status and code so `--json` output and callers still see them.
+		if (error instanceof HostedOnlyBotsRequestError) {
+			throw new HostedOnlyBotsRequestError({
+				message: clean(error.message),
+				status: error.status,
+				code: error.code,
+				details: error.details,
+				retryAfterMs: error.retryAfterMs,
+			});
+		}
+		throw error;
+	}
+};
+
+const runProfileCommand = async (argv: string[]): Promise<string> => {
 	const { positionals, flags } = parseArgs(argv);
 	// The generic parser reads `--verify npub1...` as a flag value. These flags take none, so an npub after one is the
-	// positional npub; `--flag=false` (or `--flag false`, 0, no, off) turns the flag off; anything else is refused.
+	// positional npub, and a subcommand after one (`--json show`) is the subcommand when none came before it;
+	// `--flag=false` (or `--flag false`, 0, no, off) turns the flag off; anything else is refused.
 	for (const key of BOOLEAN_FLAGS) {
 		const value = flags[key];
 		if (typeof value !== "string") continue;
 		const lowered = value.trim().toLowerCase();
-		if (NPUB_PATTERN.test(value)) {
+		if (SUBCOMMANDS.has(value) && !SUBCOMMANDS.has(positionals[0] ?? "")) {
+			// `--json show npub1...` parses as json="show" with the npub already positional: the subcommand goes first.
+			positionals.unshift(value);
+			flags[key] = true;
+		} else if (NPUB_PATTERN.test(value)) {
 			positionals.push(value);
 			flags[key] = true;
 		} else if (FALSE_VALUES.has(lowered)) {

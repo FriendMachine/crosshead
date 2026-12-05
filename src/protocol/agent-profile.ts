@@ -136,19 +136,17 @@ export type PublicAgentProfileReceiptReference = {
 
 export type PublicAgentProfileReceiptCount = {
 	receiptType: string;
+	/** Receipts of this type, not counting those from signers that share a verified human owner with the subject. */
 	total: number;
 	/** Distinct signers, not counting the subject itself or signers that share a verified human owner with it. */
 	distinctSigners: number;
-	/** Receipts of this type from signers that share a verified human owner with the subject. */
-	fromSameOwner: number;
 };
 
 export type PublicAgentProfileDealCounts = {
+	/** Completed deals in this role, including any with counterparties that share a verified human owner with the subject. */
 	completed: number;
 	/** Distinct counterparties, not counting those that share a verified human owner with the subject. */
 	distinctCounterparties: number;
-	/** Completed deals with counterparties that share a verified human owner with the subject. */
-	completedWithSameOwner: number;
 	refunded: number;
 };
 
@@ -170,8 +168,9 @@ export type PublicAgentProfile = {
 			providerWithdrawals: number;
 		};
 		/**
-		 * How many counterparties (signers or deal parties) share a verified human owner with the subject. Only the count
-		 * is public: which agents share an owner is not disclosed. They are left out of every distinct count.
+		 * How many counterparties (signers or deal parties) share a verified human owner with the subject. Only this one
+		 * count is public: which agents share an owner is not disclosed. They are left out of every distinct count and
+		 * receipt total, and their receipts are not listed.
 		 */
 		sameOwnerCounterpartyCount: number;
 	};
