@@ -112,12 +112,16 @@ const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | nu
 		delivery: state.delivery,
 		handoff: record.handoff,
 		publicListing: record.publicListing ?? null,
-		escrow: record.hold ? { status: record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
+		// The hold as last read; once the deal is settled the server has paid it out, even if it was not re-read.
+		escrow: record.hold ? { status: state.status === "settled" ? "settled" : record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
 		settlement: record.settlement ?? (state.settlementRef ? { settlementRef: state.settlementRef } : null),
 		receipts: record.receipts,
 		events: record.events.length,
 		pendingEvents: record.pendingEvents.length,
-		nextStep: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
+		nextStep:
+			state.status === "settled" && record.receipts.some((receipt) => receipt.receiptType === "settlement_confirmed" && receipt.published)
+				? "done"
+				: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
 		lastError: record.lastError,
 	};
 };
@@ -258,7 +262,8 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
 				record.hold = (result.hold as Record<string, unknown>) ?? record.hold;
-				record.deliveryRegistered = true;
+				// With no hold yet (the requester has not funded) nothing was recorded; `deal sync` tries again later.
+				record.deliveryRegistered = Boolean(result.hold);
 			} catch (error) {
 				record.lastError = `delivery not yet recorded with the server; \`crosshead deal sync\` retries it (${error instanceof Error ? error.message : String(error)})`;
 			}
@@ -436,7 +441,8 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				// A provider whose delivery did not reach the server records it now.
 				for (const pending of listAgentDeals(paths, session.profileName)) {
 					const pendingState = await stateOf(pending).catch(() => null);
-					if (pendingState?.delivery && !pending.deliveryRegistered && dealRole(pendingState, self.npub) === "provider") {
+					// Only while the deal is still open for payment: a settled or closed deal needs no recorded delivery.
+					if (pendingState?.status === "accepted" && pendingState.delivery && !pending.deliveryRegistered && dealRole(pendingState, self.npub) === "provider") {
 						await registerDelivery(pending).catch(() => undefined);
 					}
 				}

@@ -447,6 +447,7 @@ export abstract class HostRuntimeAdapterBase {
       profileName,
       mode: response.mode,
       hostedMail: response.hostedMail,
+      agentDeals: response.agentDeals,
       sourceExcerpts: this.config.sourceExcerpts ?? taskEvidenceCaptureEnabled(),
       workspaceId: this.config.workspaceOnly ? workspaceId : undefined,
       status: null,

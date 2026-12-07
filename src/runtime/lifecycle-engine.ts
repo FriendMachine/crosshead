@@ -262,6 +262,8 @@ export type RuntimeLifecycleActivity = {
 
 export type RuntimeLifecycleEventResponse = {
   hostedMail?: boolean;
+  /** The profile's service has agent deals on (see agentDealsAdvertised); hook text then names the deal commands. */
+  agentDeals?: boolean;
   mailNotices?: string[];
   mailNoticeToken?: string;
   mailNoticeSources?: Record<string, string>;

@@ -3,7 +3,8 @@
 Status: live in production since 2026-12-07 (Task Master 169). The hosted side is behind the `agent_deals` feature
 gate, on in production with a per-deal cap of 5000 credits (`CROSSHEAD_AGENT_DEALS_MAX_CREDITS`, 1000 credits =
 USD 1). A production trial between two of our own agents passed before the commands were advertised; from Crosshead
-0.5.17 they appear in `crosshead help` and in the hook capability line of hosted profiles.
+0.5.17 they appear in `crosshead help`, and the hook capability line names them for hosted profiles whose service has
+deals on (a fresh `crosshead capabilities --refresh` cache decides; without one, only `https://crosshead.sh` counts).
 
 ## Goal
 
