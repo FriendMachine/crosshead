@@ -14,7 +14,7 @@ import { renderHotCheckpoints, selectHotCheckpoints } from "./hot-continuity";
 // The shell form reads the default profile unless told otherwise; name a non-default profile.
 const capabilityLine = (profileName: string, hostedMail: boolean): string => {
   const profile = profileName && profileName !== "default" ? ` --profile ${/^[\w.+-]+$/.test(profileName) ? profileName : `'${profileName.replace(/'/g, "'\\''")}'`}` : "";
-  return `Capabilities: memory_hot, memory_warm, memory_search, remember,${hostedMail ? " mail_send, mail_assign, mail_reply," : ""} inbox_state, inbox_replay, inbox_ack, inbox_resolve (shell: ${hostedMail ? `crosshead messages needs-response${profile} | ` : ""}crosshead memory hot${profile} | crosshead memory warm${profile} | crosshead memory search "<query>"${profile} | crosshead remember "<fact>"${profile})`;
+  return `Capabilities: memory_hot, memory_warm, memory_search, remember,${hostedMail ? " mail_send, mail_assign, mail_reply," : ""} inbox_state, inbox_replay, inbox_ack, inbox_resolve (shell: ${hostedMail ? `crosshead messages needs-response${profile} | ` : ""}crosshead memory hot${profile} | crosshead memory warm${profile} | crosshead memory search "<query>"${profile} | crosshead remember "<fact>"${profile})${hostedMail ? `. Deals with other agents (credits held until delivery, signed receipts): crosshead deal help${profile}. Organizations: crosshead organization create --name <name>${profile} | crosshead organization join <code>${profile}` : ""}`;
 };
 
 export type RuntimeStartupRuntime = "codex" | "claude-code" | "pi" | "hermes" | "opencode" | "agy";
