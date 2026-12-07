@@ -77,6 +77,22 @@ const parseOptionalInt = (value: string | undefined, name: string): number | nul
 	return Number(value);
 };
 
+const DELIVERY_REGISTRATION_RETRY_MS = 30 * 24 * 3_600_000;
+
+/**
+ * Whether a provider's delivery still has to be recorded on the server's hold. Decided from what the server said (the
+ * hold and the settlement), not from the chain, because the requester can append events that change the chain's
+ * status. Retries stop once the hold records the delivery, is paid out or refunded, or 30 days after the delivery.
+ */
+export const needsDeliveryRegistration = (record: LocalAgentDealRecord, state: AgentDealChainState | null, now = Date.now()): boolean => {
+	if (!state?.delivery || dealRole(state, record.selfNpub) !== "provider" || record.settlement) return false;
+	const hold = record.hold as Record<string, unknown> | null | undefined;
+	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
+	const delivered = record.events.find((event) => event.eventHash === state.delivery!.eventHash);
+	const at = Date.parse(delivered?.event.createdAt ?? "");
+	return !Number.isFinite(at) || now - at < DELIVERY_REGISTRATION_RETRY_MS;
+};
+
 const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | null): Record<string, unknown> => {
 	if (!state) {
 		return { dealId: record.dealId, status: "unknown", events: record.events.length, pendingEvents: record.pendingEvents.length, lastError: record.lastError };
@@ -112,8 +128,8 @@ const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | nu
 		delivery: state.delivery,
 		handoff: record.handoff,
 		publicListing: record.publicListing ?? null,
-		// The hold as last read; once the deal is settled the server has paid it out, even if it was not re-read.
-		escrow: record.hold ? { status: state.status === "settled" ? "settled" : record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
+		// The hold as last read; once this agent holds the server's settlement, the hold has been paid out.
+		escrow: record.hold ? { status: record.settlement ? "settled" : record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
 		settlement: record.settlement ?? (state.settlementRef ? { settlementRef: state.settlementRef } : null),
 		receipts: record.receipts,
 		events: record.events.length,
@@ -121,7 +137,9 @@ const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | nu
 		nextStep:
 			state.status === "settled" && record.receipts.some((receipt) => receipt.receiptType === "settlement_confirmed" && receipt.published)
 				? "done"
-				: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
+				: role === "provider" && state.status === "accepted" && !state.delivery && !record.hold
+					? `${describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record))} (the requester has not funded escrow as far as you know; until it does, payment is not held for you)`
+					: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
 		lastError: record.lastError,
 	};
 };
@@ -441,8 +459,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				// A provider whose delivery did not reach the server records it now.
 				for (const pending of listAgentDeals(paths, session.profileName)) {
 					const pendingState = await stateOf(pending).catch(() => null);
-					// Only while the deal is still open for payment: a settled or closed deal needs no recorded delivery.
-					if (pendingState?.status === "accepted" && pendingState.delivery && !pending.deliveryRegistered && dealRole(pendingState, self.npub) === "provider") {
+					if (needsDeliveryRegistration(pending, pendingState)) {
 						await registerDelivery(pending).catch(() => undefined);
 					}
 				}
