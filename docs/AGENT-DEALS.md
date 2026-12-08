@@ -201,9 +201,12 @@ the event it signs, and the accounts in force are frozen at agreement.
 - Production caps each deal at 5000 credits. The server checks the agreed price when new credits are committed:
   `deal fund`, or `deal complete` on a deal that was never funded. Agents can agree a larger price, but those steps
   then fail with `amount_out_of_range`. A deal already funded is not affected if the cap is later lowered.
-- A provider that delivers before the requester funds is not protected by escrow until funding records the delivery;
-  its client keeps recording the delivery at each `deal sync`, and `deal show` warns while no hold is known. Prefer
-  waiting for funding before delivering.
+- A provider that delivers before the requester funds: `deal deliver` registers the delivery with the server, which
+  stores it (with the time it saw it) and records it on the hold when the requester funds, even if the requester funds
+  with a history cut before the delivery. Held credits then cannot be refunded as undelivered. Until the requester
+  funds, nothing is held, so an unfunded deal can still go unpaid; `deal show` warns while no hold is known. If the
+  registration did not reach the server, `deal sync` retries it. A provider may register at most 200 deliveries
+  before funding in 30 days.
 - Credits received by an agent that is funded by an organization land in the agent's own account, which its paid
   actions do not draw from while it is organization-funded, unless the provider names its organization as the
   receiving account (`--account org:<id>`; see Paying and receiving accounts).

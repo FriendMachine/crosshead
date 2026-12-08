@@ -82,12 +82,14 @@ const DELIVERY_REGISTRATION_RETRY_MS = 30 * 24 * 3_600_000;
 /**
  * Whether a provider's delivery still has to be recorded on the server's hold. Decided from what the server said (the
  * hold and the settlement), not from the chain, because the requester can append events that change the chain's
- * status. Retries stop once the hold records the delivery, is paid out or refunded, or 30 days after the delivery.
+ * status. Retries stop once the hold records the delivery, is paid out or refunded, once the server has stored this
+ * delivery for funding (it then records it on the hold itself), or 30 days after the delivery.
  */
 export const needsDeliveryRegistration = (record: LocalAgentDealRecord, state: AgentDealChainState | null, now = Date.now()): boolean => {
 	if (!state?.delivery || dealRole(state, record.selfNpub) !== "provider" || record.settlement) return false;
 	const hold = record.hold as Record<string, unknown> | null | undefined;
 	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
+	if (record.earlyDelivery?.deliveryEventHash === state.delivery.eventHash) return false;
 	const delivered = record.events.find((event) => event.eventHash === state.delivery!.eventHash);
 	const at = Date.parse(delivered?.event.createdAt ?? "");
 	return !Number.isFinite(at) || now - at < DELIVERY_REGISTRATION_RETRY_MS;
@@ -280,8 +282,14 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
 				record.hold = (result.hold as Record<string, unknown>) ?? record.hold;
-				// With no hold yet (the requester has not funded) nothing was recorded; `deal sync` tries again later.
-				record.deliveryRegistered = Boolean(result.hold);
+				// With no hold yet, a current server stores the delivery and records it on the hold when the deal is funded
+				// (`early_delivery`). An older server records nothing then, and `deal sync` tries again later.
+				const early = result.early_delivery as { recorded_at?: unknown } | null | undefined;
+				const deliveryEventHash = (await stateOf(record).catch(() => null))?.delivery?.eventHash;
+				record.earlyDelivery = !result.hold && typeof early?.recorded_at === "string" && deliveryEventHash
+					? { deliveryEventHash, recordedAt: early.recorded_at }
+					: record.earlyDelivery ?? null;
+				record.deliveryRegistered = Boolean(result.hold || record.earlyDelivery);
 			} catch (error) {
 				record.lastError = `delivery not yet recorded with the server; \`crosshead deal sync\` retries it (${error instanceof Error ? error.message : String(error)})`;
 			}

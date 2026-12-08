@@ -43,6 +43,14 @@ describe("provider delivery registration retry", () => {
 		expect(needsDeliveryRegistration(record, state, deliveredAt + 1_000)).toBe(false);
 	});
 
+	it("stops once the server stored this delivery for funding, but not for another delivery", async () => {
+		const { record, state } = await deliveredDeal();
+		const deliveredAt = Date.parse(record.events.at(-1)!.event.createdAt);
+		const recordedAt = new Date(deliveredAt).toISOString();
+		expect(needsDeliveryRegistration({ ...record, earlyDelivery: { deliveryEventHash: state.delivery.eventHash, recordedAt } }, state, deliveredAt)).toBe(false);
+		expect(needsDeliveryRegistration({ ...record, earlyDelivery: { deliveryEventHash: "sha256:other", recordedAt } }, state, deliveredAt)).toBe(true);
+	});
+
 	it("stops once the hold is paid out or refunded, the settlement is known, or after 30 days", async () => {
 		const { record, state } = await deliveredDeal();
 		const deliveredAt = Date.parse(record.events.at(-1)!.event.createdAt);
