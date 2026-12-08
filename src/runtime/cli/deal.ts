@@ -144,7 +144,18 @@ const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | nu
 		handoff: record.handoff,
 		publicListing: record.publicListing ?? null,
 		// The hold as last read; once this agent holds the server's settlement, the hold has been paid out.
-		escrow: record.hold ? { status: record.settlement ? "settled" : record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
+		escrow: record.hold
+			? {
+				status: record.settlement ? "settled" : record.hold.status,
+				amountCredits: record.hold.amount_credits,
+				deadline: record.hold.deadline,
+				delivered: Boolean(record.hold.delivered_at),
+				// The hold names no agreement; a different amount means the requester funded an agreement other than this one.
+				...(state.agreement && Number(record.hold.amount_credits) !== state.agreement.priceCredits
+					? { warning: `held ${String(record.hold.amount_credits)} credits, but you agreed ${state.agreement.priceCredits}; the requester may have funded a different agreement for this deal` }
+					: {}),
+			}
+			: null,
 		settlement: record.settlement ?? (state.settlementRef ? { settlementRef: state.settlementRef } : null),
 		receipts: record.receipts,
 		events: record.events.length,
