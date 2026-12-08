@@ -1,4 +1,5 @@
 import { applyMailPage, readMailItem, inspectMailView, mailCursor, pruneRemovedMailProfiles, reserveMailNotices, confirmMailNotices, mailNoticeContacts, type MailView } from "./mail-cache";
+import { agentDealsAdvertised } from "./capability-cache";
 import type { AgentMailRequest } from "./agent-mail";
 import {
   ARCHIVE_RECALL_BUDGET, MAX_ARCHIVE_RECALL_GOAL_CHARS, approveArchiveRecall, archivePackId,
@@ -2627,6 +2628,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const profile = loadProfile(this.paths, result.event.profileName);
 			if (profile && !isLocalOnlyRuntimeProfile(profile)) {
 				result.hostedMail = true;
+				result.agentDeals = agentDealsAdvertised(this.paths.cache, profile.apiBase);
 				try {
 					const batch = reserveMailNotices(this.paths.state, profile, this.localMailSenders(profile));
 					result.mailNoticeSources = batch.sources;

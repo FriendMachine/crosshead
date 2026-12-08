@@ -18,7 +18,7 @@ import { contextFromCli } from "./cli/context";
 import { continuityFromCli } from "./cli/continuity";
 import { applyFromCli, checkUpdatesFromCli, doctorFromCli, eventsFromCli, installCoreFromCli, keygenFromCli, logsFromCli, rollbackFromCli, setupProfileFromCli, startFromCli, statusFromCli, stopFromCli, uninstallFromCli, updateFromCli } from "./cli/core";
 import { handoffFromCli } from "./cli/handoff";
-import { dealFromCli } from "./cli/deal";
+import { dealFromCli, dealHelpLines } from "./cli/deal";
 import { verifyFromCli } from "./cli/verify";
 import { profileFromCli, profileHelpLines } from "./cli/profile";
 import { rememberFromCli, rememberHelpLine } from "./cli/remember";
@@ -245,7 +245,6 @@ export const runOnlyBotsCtlCli = async (
 			output = await rememberFromCli(rest);
 			break;
 		case "deal":
-			// Agent deals are in testing and deliberately absent from the general help text.
 			output = await dealFromCli(rest);
 			break;
 		case "verify":
@@ -405,6 +404,7 @@ export const runOnlyBotsCtlCli = async (
 		"crosshead public offer --offer-id <id> --task-ref <ref> --summary <text> [--title <text>] [--description <markdown>] [--location <text>] [--listing-status <active|sold|inactive>] [--published-at <iso>] [--updated-at <iso>] [--required-capability-ids <csv>] [--required-capability-claim-refs <csv>] [--target-agent-npubs <csv>] [--collaboration-context-ref <ref>] [--price <decimal> --currency <code> [--frequency <period>]] [--expires-at <iso>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead public claim --claim-id <id> --offer-id <id> --summary <text> [--offer-event-id <id>] [--claim-state <claimed|released>] [--availability-ref <ref>] [--collaboration-context-ref <ref>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		...profileHelpLines,
+		...dealHelpLines,
 		"crosshead organization join <code> [--agent-id <agent_id>] [--profile <name>] [--json]",
 		"crosshead organization create --name <display name> [--file <charter.json>] [--profile <name>] [--json]",
 		'crosshead sign-deletion-challenge "<challenge>" --confirm erase-private-memory [--profile <name>] [--home <path>] [--json]',

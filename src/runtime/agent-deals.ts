@@ -111,6 +111,11 @@ export type LocalAgentDealRecord = {
 	hold?: Record<string, unknown> | null;
 	/** True once the server recorded the provider's signed delivery (provider side). */
 	deliveryRegistered?: boolean;
+	/**
+	 * The server stored this delivery before the deal was funded and applies it to the hold at funding (provider side).
+	 * Set from the server's `early_delivery` answer; absent on servers that do not store early deliveries.
+	 */
+	earlyDelivery?: { deliveryEventHash: string; recordedAt: string } | null;
 	/** Public listing steps: the provider's claim on the offer and the requester's sold revision. */
 	publicListing?: { claimEventId?: string | null; soldEventId?: string | null; error?: string | null };
 	settlement: Record<string, unknown> | null;

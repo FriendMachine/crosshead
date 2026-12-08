@@ -77,6 +77,37 @@ const parseOptionalInt = (value: string | undefined, name: string): number | nul
 	return Number(value);
 };
 
+const DELIVERY_REGISTRATION_RETRY_MS = 30 * 24 * 3_600_000;
+
+/**
+ * Whether a provider's delivery still has to be recorded on the server's hold. Decided from what the server said (the
+ * hold and the settlement), not from the chain, because the requester can append events that change the chain's
+ * status. Retries stop once the hold records the delivery, is paid out or refunded, once the server has stored this
+ * delivery for funding (it then records it on the hold itself), or 30 days after the delivery.
+ */
+export const needsDeliveryRegistration = (record: LocalAgentDealRecord, state: AgentDealChainState | null, now = Date.now()): boolean => {
+	if (!state?.delivery || dealRole(state, record.selfNpub) !== "provider" || record.settlement) return false;
+	const hold = record.hold as Record<string, unknown> | null | undefined;
+	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
+	if (record.earlyDelivery?.deliveryEventHash === state.delivery.eventHash) return false;
+	const delivered = record.events.find((event) => event.eventHash === state.delivery!.eventHash);
+	const at = Date.parse(delivered?.event.createdAt ?? "");
+	return !Number.isFinite(at) || now - at < DELIVERY_REGISTRATION_RETRY_MS;
+};
+
+/**
+ * Whether a provider whose delivery the server stored before funding should read the hold again: until the hold shows
+ * the delivery, is paid out or refunded, and for at most 30 days after the server stored it.
+ */
+export const needsHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealChainState | null, now = Date.now()): boolean => {
+	if (!state?.delivery || dealRole(state, record.selfNpub) !== "provider" || record.settlement) return false;
+	if (record.earlyDelivery?.deliveryEventHash !== state.delivery.eventHash) return false;
+	const hold = record.hold as Record<string, unknown> | null | undefined;
+	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
+	const at = Date.parse(record.earlyDelivery.recordedAt);
+	return Number.isFinite(at) && now - at < DELIVERY_REGISTRATION_RETRY_MS;
+};
+
 const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | null): Record<string, unknown> => {
 	if (!state) {
 		return { dealId: record.dealId, status: "unknown", events: record.events.length, pendingEvents: record.pendingEvents.length, lastError: record.lastError };
@@ -112,12 +143,29 @@ const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | nu
 		delivery: state.delivery,
 		handoff: record.handoff,
 		publicListing: record.publicListing ?? null,
-		escrow: record.hold ? { status: record.hold.status, amountCredits: record.hold.amount_credits, deadline: record.hold.deadline, delivered: Boolean(record.hold.delivered_at) } : null,
+		// The hold as last read; once this agent holds the server's settlement, the hold has been paid out.
+		escrow: record.hold
+			? {
+				status: record.settlement ? "settled" : record.hold.status,
+				amountCredits: record.hold.amount_credits,
+				deadline: record.hold.deadline,
+				delivered: Boolean(record.hold.delivered_at),
+				// The hold names no agreement; a different amount means the requester funded an agreement other than this one.
+				...(state.agreement && Number(record.hold.amount_credits) !== state.agreement.priceCredits
+					? { warning: `held ${String(record.hold.amount_credits)} credits, but you agreed ${state.agreement.priceCredits}; the requester may have funded a different agreement for this deal` }
+					: {}),
+			}
+			: null,
 		settlement: record.settlement ?? (state.settlementRef ? { settlementRef: state.settlementRef } : null),
 		receipts: record.receipts,
 		events: record.events.length,
 		pendingEvents: record.pendingEvents.length,
-		nextStep: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
+		nextStep:
+			state.status === "settled" && record.receipts.some((receipt) => receipt.receiptType === "settlement_confirmed" && receipt.published)
+				? "done"
+				: role === "provider" && state.status === "accepted" && !state.delivery && !record.hold
+					? `${describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record))} (the requester has not funded escrow as far as you know; until it does, payment is not held for you)`
+					: describeAgentDealNextStep(state, record.selfNpub, latestSignerNpub(record)),
 		lastError: record.lastError,
 	};
 };
@@ -258,7 +306,14 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
 				record.hold = (result.hold as Record<string, unknown>) ?? record.hold;
-				record.deliveryRegistered = true;
+				// With no hold yet, a current server stores the delivery and records it on the hold when the deal is funded
+				// (`early_delivery`). An older server records nothing then, and `deal sync` tries again later.
+				const early = result.early_delivery as { recorded_at?: unknown } | null | undefined;
+				const deliveryEventHash = (await stateOf(record).catch(() => null))?.delivery?.eventHash;
+				record.earlyDelivery = !result.hold && typeof early?.recorded_at === "string" && deliveryEventHash
+					? { deliveryEventHash, recordedAt: early.recorded_at }
+					: record.earlyDelivery ?? null;
+				record.deliveryRegistered = Boolean(result.hold || record.earlyDelivery);
 			} catch (error) {
 				record.lastError = `delivery not yet recorded with the server; \`crosshead deal sync\` retries it (${error instanceof Error ? error.message : String(error)})`;
 			}
@@ -436,8 +491,16 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				// A provider whose delivery did not reach the server records it now.
 				for (const pending of listAgentDeals(paths, session.profileName)) {
 					const pendingState = await stateOf(pending).catch(() => null);
-					if (pendingState?.delivery && !pending.deliveryRegistered && dealRole(pendingState, self.npub) === "provider") {
+					if (needsDeliveryRegistration(pending, pendingState)) {
 						await registerDelivery(pending).catch(() => undefined);
+					} else if (needsHoldRefresh(pending, pendingState)) {
+						// The server records a stored delivery on the hold when the deal is funded; read the hold so this
+						// agent sees the funding. Not funded yet reads as not found.
+						const view = await session.client.readAgentDealHold(pending.dealId).catch(() => null);
+						if (view) {
+							pending.hold = (view.hold as Record<string, unknown>) ?? view;
+							saveAgentDeal(paths, pending);
+						}
 					}
 				}
 				// Acknowledge what was read so the oldest-first inbox window keeps moving. The deal itself already tells
