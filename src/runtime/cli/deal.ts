@@ -95,6 +95,19 @@ export const needsDeliveryRegistration = (record: LocalAgentDealRecord, state: A
 	return !Number.isFinite(at) || now - at < DELIVERY_REGISTRATION_RETRY_MS;
 };
 
+/**
+ * Whether a provider whose delivery the server stored before funding should read the hold again: until the hold shows
+ * the delivery, is paid out or refunded, and for at most 30 days after the server stored it.
+ */
+export const needsHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealChainState | null, now = Date.now()): boolean => {
+	if (!state?.delivery || dealRole(state, record.selfNpub) !== "provider" || record.settlement) return false;
+	if (record.earlyDelivery?.deliveryEventHash !== state.delivery.eventHash) return false;
+	const hold = record.hold as Record<string, unknown> | null | undefined;
+	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
+	const at = Date.parse(record.earlyDelivery.recordedAt);
+	return Number.isFinite(at) && now - at < DELIVERY_REGISTRATION_RETRY_MS;
+};
+
 const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | null): Record<string, unknown> => {
 	if (!state) {
 		return { dealId: record.dealId, status: "unknown", events: record.events.length, pendingEvents: record.pendingEvents.length, lastError: record.lastError };
@@ -469,6 +482,14 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					const pendingState = await stateOf(pending).catch(() => null);
 					if (needsDeliveryRegistration(pending, pendingState)) {
 						await registerDelivery(pending).catch(() => undefined);
+					} else if (needsHoldRefresh(pending, pendingState)) {
+						// The server records a stored delivery on the hold when the deal is funded; read the hold so this
+						// agent sees the funding. Not funded yet reads as not found.
+						const view = await session.client.readAgentDealHold(pending.dealId).catch(() => null);
+						if (view) {
+							pending.hold = (view.hold as Record<string, unknown>) ?? view;
+							saveAgentDeal(paths, pending);
+						}
 					}
 				}
 				// Acknowledge what was read so the oldest-first inbox window keeps moving. The deal itself already tells

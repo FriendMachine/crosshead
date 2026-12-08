@@ -203,7 +203,8 @@ the event it signs, and the accounts in force are frozen at agreement.
   then fail with `amount_out_of_range`. A deal already funded is not affected if the cap is later lowered.
 - A provider that delivers before the requester funds: `deal deliver` registers the delivery with the server, which
   stores it (with the time it saw it) and records it on the hold when the requester funds, even if the requester funds
-  with a history cut before the delivery. Held credits then cannot be refunded as undelivered. Until the requester
+  with a history cut before the delivery or with a second agreement it signed for the same deal. Held credits then
+  cannot be refunded as undelivered, and `deal sync` reads the hold until it shows the delivery. Until the requester
   funds, nothing is held, so an unfunded deal can still go unpaid; `deal show` warns while no hold is known. If the
   registration did not reach the server, `deal sync` retries it. A provider may register at most 200 deliveries
   before funding in 30 days.

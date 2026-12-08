@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { buildDealTerms, buildNextDealEvent, deliveryNotes, newLocalAgentDeal, type LocalAgentDealRecord } from "../../src/runtime/agent-deals";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
-import { needsDeliveryRegistration } from "../../src/runtime/cli/deal";
+import { needsDeliveryRegistration, needsHoldRefresh } from "../../src/runtime/cli/deal";
 
 const agent = (name: string) => {
 	const secret = generateSecretKey();
@@ -49,6 +49,12 @@ describe("provider delivery registration retry", () => {
 		const recordedAt = new Date(deliveredAt).toISOString();
 		expect(needsDeliveryRegistration({ ...record, earlyDelivery: { deliveryEventHash: state.delivery.eventHash, recordedAt } }, state, deliveredAt)).toBe(false);
 		expect(needsDeliveryRegistration({ ...record, earlyDelivery: { deliveryEventHash: "sha256:other", recordedAt } }, state, deliveredAt)).toBe(true);
+		// Instead it reads the hold until funding shows the delivery, for at most 30 days.
+		const stored = { ...record, earlyDelivery: { deliveryEventHash: state.delivery.eventHash, recordedAt } };
+		expect(needsHoldRefresh(stored, state, deliveredAt)).toBe(true);
+		expect(needsHoldRefresh({ ...stored, hold: { status: "held", delivered_at: recordedAt } }, state, deliveredAt)).toBe(false);
+		expect(needsHoldRefresh(stored, state, deliveredAt + 31 * 24 * 3_600_000)).toBe(false);
+		expect(needsHoldRefresh(record, state, deliveredAt)).toBe(false);
 	});
 
 	it("stops once the hold is paid out or refunded, the settlement is known, or after 30 days", async () => {
