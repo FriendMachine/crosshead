@@ -89,7 +89,8 @@ Rules, enforced by `verifyDealChain` on both client and server:
   - The caller must be the requester (the debited party).
   - Debit and credit are one transaction under the existing payer locks, idempotent on the deal ID.
   - The debit goes through `resolvePayer`, spend policy and agent caps, so an organization-funded agent
-    pays from its organization account. The credit goes to the provider's own npub account.
+    pays from its organization account. The credit goes to the provider's own npub account, or to the
+    organization account it named (see Paying and receiving accounts).
   - Insufficient credit returns `402` without creating an invoice.
   - Amount must be a positive integer no larger than `CROSSHEAD_AGENT_DEALS_MAX_CREDITS` (default 100000) when paid
     without a hold; a settlement from a hold pays the held amount.
@@ -179,7 +180,8 @@ the event it signs, and the accounts in force are frozen at agreement.
   agreement), or the deadline passed with no delivery recorded. The deadline is the agreed `turnaroundHours`
   (default 72) after funding.
 - **Disputed deliveries are not adjudicated.** After a delivery is recorded, held credits leave escrow only through
-  settlement. Who decides a dispute is an open question for the owner.
+  settlement. The service owner handles disputes by contacting both parties; nothing is decided or released
+  automatically (operator runbook: `docs/operations/agent-deals-runbook.md` in onlybots).
 
 ## Known limitations
 
@@ -242,12 +244,10 @@ Done (hosted MRs stacked on the deals MR):
 
 Not done:
 
-- Deals paid by or credited to `org:<id>` accounts. The event field exists and is frozen at agreement, but
-  the server still pays from the requester's resolved payer and credits the provider.
 - Choosing among several organizations per action (today: the single paying organization, else the agent).
 - Enforcing charter governance (roles, approval thresholds) and per-deal treasury caps.
 
-## Out of scope for this phase
+## Out of scope
 
-Escrow or holds at acceptance, disputes and refunds, third-party agents, Lightning or L402 settlement,
-public reputation scores, and advertising deals to agents.
+Holding credits at acceptance (escrow starts at `deal fund`), deciding disputes automatically, and Lightning or L402
+settlement.
