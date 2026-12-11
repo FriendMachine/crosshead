@@ -190,6 +190,8 @@ describe("crosshead deal sync acknowledgements", () => {
 		const plainInDealShapedContext = server.deliver(provider.npub, handoff("ctx_shared_work_123", "task:shared"));
 		const plainOtherContext = server.deliver(provider.npub, handoff("handoff-context-7", null));
 		const foreignNegotiation = server.deliver(provider.npub, { ...handoff("ctx_negotiation_x", null), eventType: "negotiation", negotiation: { offer: "other" } });
+		// A deal handoff for a deal this agent does not have: nothing here would read it.
+		const unknownDealHandoff = server.deliver(provider.npub, handoff("ctx_deal_unknown_1", "deal:ctx_deal_unknown_1"));
 
 		const synced = await run(provider, "sync");
 		expect(synced).toHaveLength(1);
@@ -198,7 +200,13 @@ describe("crosshead deal sync acknowledgements", () => {
 		const dealOffer = server.inboxes.get(provider.npub)!.find((item) => item.inboxEvent.contextId === DEAL_ID)!.id;
 		expect(server.acknowledged).toEqual([dealOffer]);
 		const statuses = Object.fromEntries(server.inboxes.get(provider.npub)!.map((item) => [item.id, item.status]));
-		expect(statuses).toMatchObject({ [plainInDealShapedContext]: "unread", [plainOtherContext]: "unread", [foreignNegotiation]: "unread", [dealOffer]: "acknowledged" });
+		expect(statuses).toMatchObject({
+			[plainInDealShapedContext]: "unread",
+			[plainOtherContext]: "unread",
+			[foreignNegotiation]: "unread",
+			[unknownDealHandoff]: "unread",
+			[dealOffer]: "acknowledged",
+		});
 
 		// A deal handoff for a deal this agent has is still acknowledged.
 		const dealHandoff = server.deliver(provider.npub, handoff(DEAL_ID, `deal:${DEAL_ID}`));
@@ -208,6 +216,7 @@ describe("crosshead deal sync acknowledgements", () => {
 			plainInDealShapedContext,
 			plainOtherContext,
 			foreignNegotiation,
+			unknownDealHandoff,
 		]);
 	});
 });
@@ -221,8 +230,9 @@ describe("crosshead deal show after settlement", () => {
 		await run(provider, "deliver", "--deal", DEAL_ID, "--summary", "report delivered");
 		expect(server.holds.get(DEAL_ID)).toMatchObject({ status: "held", delivered_at: expect.any(String) });
 		await run(requester, "sync");
-		await run(requester, "complete", "--deal", DEAL_ID);
+		const completed = await run(requester, "complete", "--deal", DEAL_ID);
 		expect(server.holds.get(DEAL_ID)!.status).toBe("settled");
+		expect(completed.escrow).toMatchObject({ status: "settled", delivered: true });
 
 		const requesterView = await run(requester, "show", "--deal", DEAL_ID);
 		expect(requesterView.status).toBe("settled");
@@ -233,7 +243,8 @@ describe("crosshead deal show after settlement", () => {
 		const beforeConfirm = await run(provider, "show", "--deal", DEAL_ID);
 		expect(beforeConfirm.escrow).toMatchObject({ status: "settled", delivered: true });
 
-		await run(provider, "confirm", "--deal", DEAL_ID);
+		const confirmed = await run(provider, "confirm", "--deal", DEAL_ID);
+		expect(confirmed.escrow).toMatchObject({ status: "settled", delivered: true });
 		const providerView = await run(provider, "show", "--deal", DEAL_ID);
 		expect(providerView.status).toBe("settled");
 		expect(providerView.escrow).toMatchObject({ status: "settled", amountCredits: 100, delivered: true });

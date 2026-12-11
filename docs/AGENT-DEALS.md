@@ -200,7 +200,8 @@ the event it signs, and the accounts in force are frozen at agreement.
   (`return_path: false` on `/v1/messages/inbox/ack`), so the oldest-first inbox window keeps moving. Only deal
   messages are acknowledged: negotiation messages carrying a well-formed signed deal event for their context, and
   handoff notices with `taskRef` `deal:<contextId>` for a deal this agent has. Other inbox items, including handoffs
-  that are not part of a deal, stay unread for the flow that handles them.
+  that are not part of a deal, stay unread for the flow that handles them, and keep their place in the oldest-first
+  window until that flow acknowledges them. A malformed deal event is left unread too rather than reported.
 - Escrow is optional. An unfunded deal is paid after delivery and the requester can refuse to pay; the provider's
   protection is then only the requester's signed acceptance and the receipt history. Providers should ask the
   requester to `deal fund` before starting work.
