@@ -1,7 +1,13 @@
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 
-import { describeAgentDealNextStep, type AgentDealChainState, type SignedAgentDealEvent } from "../../protocol/agent-deals";
+import {
+	describeAgentDealNextStep,
+	isAgentDealId,
+	validateSignedAgentDealEvent,
+	type AgentDealChainState,
+	type SignedAgentDealEvent,
+} from "../../protocol/agent-deals";
 import { validateTypedInboxEvent } from "../../protocol/collaboration";
 import {
 	buildDealTerms,
@@ -25,6 +31,7 @@ import {
 	type LocalAgentDealRecord,
 } from "../agent-deals";
 import { verifyHandoffCapsule } from "../handoff-capsules";
+import { HostedOnlyBotsRequestError } from "../hosted-client";
 import { buildCapturedContinuityContext, normalizeCapturedContextToContinuityIr, type ContinuityRuntime } from "../continuity-ir";
 import { OnlyBotsLocalRuntimeDaemon, parseArgs } from "../local-runtime";
 import { resolveRuntimePaths } from "../runtime-persistence";
@@ -106,6 +113,47 @@ export const needsHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealC
 	if (hold?.delivered_at || hold?.status === "settled" || hold?.status === "refunded") return false;
 	const at = Date.parse(record.earlyDelivery.recordedAt);
 	return Number.isFinite(at) && now - at < DELIVERY_REGISTRATION_RETRY_MS;
+};
+
+/**
+ * Whether the hold should be read from the server because the deal settled since it was last read. A hold read before
+ * settlement still says `held` and lacks a delivery recorded after it was read. Settled is decided from the server's
+ * settlement or the signed chain (the provider's view before `deal confirm`); what is shown is what the server says.
+ * Stops once the hold is paid out or refunded, or once it was read after settlement (or found absent); `deal complete`
+ * and `deal confirm` read it again in that last case (`force`).
+ */
+export const needsSettledHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealChainState | null, force = false): boolean => {
+	if (!record.settlement && state?.status !== "settled") return false;
+	if (record.settledHoldRead && !force) return false;
+	const status = (record.hold as Record<string, unknown> | null | undefined)?.status;
+	return status !== "settled" && status !== "refunded";
+};
+
+/** An inbox item `crosshead deal sync` handles: a signed deal event or the requester's deal handoff. */
+type DealInboxEntry = { inboxId: string; unread: boolean; event: Record<string, unknown>; dealEvent: SignedAgentDealEvent | null };
+
+/**
+ * Classifies an inbox item. Only negotiation messages carrying a well-formed signed deal event for their context, and
+ * handoff notices that `crosshead deal handoff` built (`taskRef` `deal:<contextId>`), belong to deals. Anything else is
+ * left unread for the flow it belongs to.
+ */
+export const dealInboxEntry = (item: Record<string, unknown>): DealInboxEntry | null => {
+	const event = item.inboxEvent as Record<string, unknown> | null | undefined;
+	const inboxId = typeof item.id === "string" ? item.id : String(item.id ?? "");
+	if (!event || typeof event !== "object" || !inboxId) return null;
+	const contextId = event.contextId;
+	if (!isAgentDealId(contextId)) return null;
+	const unread = item.status === "unread";
+	if (event.eventType === "negotiation") {
+		const dealEvent = (event.negotiation as Record<string, unknown> | null | undefined)?.dealEvent;
+		if (validateSignedAgentDealEvent(dealEvent).length > 0) return null;
+		if ((dealEvent as SignedAgentDealEvent).dealId !== contextId) return null;
+		return { inboxId, unread, event, dealEvent: dealEvent as SignedAgentDealEvent };
+	}
+	if (event.eventType === "handoff_created" && event.taskRef === `deal:${contextId}`) {
+		return { inboxId, unread, event, dealEvent: null };
+	}
+	return null;
 };
 
 const summarize = (record: LocalAgentDealRecord, state: AgentDealChainState | null): Record<string, unknown> => {
@@ -302,6 +350,19 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			record.hold = (result.hold as Record<string, unknown>) ?? result;
 			saveAgentDeal(paths, record);
 		};
+		// Reads the hold once the deal settled, so the escrow shown is the server's. Best effort: a failure leaves the
+		// record as it was and a later command tries again; a deal with no hold (unfunded) is not asked about again.
+		const refreshSettledHold = async (record: LocalAgentDealRecord, state: AgentDealChainState | null, force = false): Promise<void> => {
+			if (!needsSettledHoldRefresh(record, state, force)) return;
+			try {
+				const view = await session.client.readAgentDealHold(record.dealId);
+				record.hold = (view.hold as Record<string, unknown>) ?? view;
+			} catch (error) {
+				if (!(error instanceof HostedOnlyBotsRequestError && error.status === 404)) return;
+			}
+			record.settledHoldRead = true;
+			saveAgentDeal(paths, record);
+		};
 		const registerDelivery = async (record: LocalAgentDealRecord): Promise<void> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
@@ -443,30 +504,31 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				const items = Array.isArray(inbox.items) ? (inbox.items as Array<Record<string, unknown>>) : [];
 				const touched = new Map<string, LocalAgentDealRecord>();
 				const report: Record<string, unknown>[] = [];
-				const grouped = new Map<string, Array<{ inboxId: string; event: Record<string, unknown> }>>();
+				const grouped = new Map<string, DealInboxEntry[]>();
 				const toAcknowledge: string[] = [];
 				for (const item of items) {
-					const event = item.inboxEvent as Record<string, unknown> | null;
-					const inboxId = String(item.id ?? "");
-					if (!event || !inboxId || !["negotiation", "handoff_created"].includes(String(event.eventType))) continue;
-					if (item.status === "unread") toAcknowledge.push(inboxId);
-					const contextId = String(event.contextId ?? "");
+					const entry = dealInboxEntry(item);
+					if (!entry) continue;
+					const contextId = String(entry.event.contextId);
 					const list = grouped.get(contextId) ?? [];
-					list.push({ inboxId, event });
+					list.push(entry);
 					grouped.set(contextId, list);
 				}
 				for (const [dealId, entries] of grouped) {
 					let record = loadAgentDeal(paths, session.profileName, dealId);
 					const fresh = entries.filter((entry) => !record?.processedInboxIds.includes(entry.inboxId));
-					if (fresh.length === 0) continue;
-					const incoming = fresh
-						.filter((entry) => entry.event.eventType === "negotiation")
-						.map((entry) => (entry.event.negotiation as { dealEvent: SignedAgentDealEvent }).dealEvent);
-					if (!record) {
+					const incoming = fresh.flatMap((entry) => (entry.dealEvent ? [entry.dealEvent] : []));
+					if (!record && fresh.length > 0) {
 						const genesis = incoming.find((event) => event.sequence === 0);
-						if (!genesis || (genesis.parties?.requesterNpub !== self.npub && genesis.parties?.providerNpub !== self.npub)) continue;
-						record = newLocalAgentDeal(dealId, session.profileName, self.npub);
+						if (genesis && (genesis.parties?.requesterNpub === self.npub || genesis.parties?.providerNpub === self.npub)) {
+							record = newLocalAgentDeal(dealId, session.profileName, self.npub);
+						}
 					}
+					// Deal events are read here whatever happens to them; a deal handoff only once its deal is known here.
+					for (const entry of entries) {
+						if (entry.unread && (entry.dealEvent || record)) toAcknowledge.push(entry.inboxId);
+					}
+					if (!record || fresh.length === 0) continue;
 					const merged = await mergeIncomingDealEvents(record, incoming);
 					const state = await stateOf(record);
 					for (const entry of fresh.filter((candidate) => candidate.event.eventType === "handoff_created")) {
@@ -485,6 +547,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					record.processedInboxIds.push(...fresh.map((entry) => entry.inboxId));
 					record.lastError = merged.rejected.length > 0 ? merged.rejected.join("; ") : null;
 					saveAgentDeal(paths, record);
+					await refreshSettledHold(record, state);
 					touched.set(dealId, record);
 					report.push({ ...summarize(record, state), note: `${merged.appended} new event(s)${merged.rejected.length ? `, ${merged.rejected.length} rejected` : ""}` });
 				}
@@ -502,6 +565,8 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 							saveAgentDeal(paths, pending);
 						}
 					}
+					// A deal that settled since its hold was read, including records an older client left stale.
+					await refreshSettledHold(pending, pendingState);
 				}
 				// Acknowledge what was read so the oldest-first inbox window keeps moving. The deal itself already tells
 				// the sender what happened, so no automatic acknowledgement message is sent back.
@@ -520,6 +585,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			case "show": {
 				const record = requireAgentDeal(paths, session.profileName, required(flags, "deal", "show"));
 				const state = await stateOf(record);
+				await refreshSettledHold(record, state);
 				return json && flags.events === true
 					? JSON.stringify({ ...summarize(record, state), chain: record.events }, null, 2)
 					: render(summarize(record, state), json);
@@ -652,6 +718,8 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					record.settlement = (settled.settlement as Record<string, unknown>) ?? settled;
 					saveAgentDeal(paths, record);
 				}
+				// The hold was last read at funding: read it again so it shows the payout and any recorded delivery.
+				await refreshSettledHold(record, state, true);
 				const settlementId = String(record.settlement.settlement_id ?? record.settlement.settlementId);
 				// 2. Record the settlement in the signed chain and tell the provider.
 				if (state.status !== "settled") {
@@ -722,6 +790,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					throw new Error("the server settlement does not match the agreed payee or price");
 				}
 				record.settlement = view;
+				await refreshSettledHold(record, state, true);
 				await publishReceipt(record, state, "settlement_confirmed", settlementId, `Paid ${state.agreement!.priceCredits} credits as agreed`);
 				saveAgentDeal(paths, record);
 				return render(summarize(record, state), json);

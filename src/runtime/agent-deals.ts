@@ -116,6 +116,11 @@ export type LocalAgentDealRecord = {
 	 * Set from the server's `early_delivery` answer; absent on servers that do not store early deliveries.
 	 */
 	earlyDelivery?: { deliveryEventHash: string; recordedAt: string } | null;
+	/**
+	 * True once this agent read the server's hold after the deal settled, or learned the deal has none (an unfunded
+	 * deal). Stops further reads; until then `hold` may be the state seen before settlement.
+	 */
+	settledHoldRead?: boolean;
 	/** Public listing steps: the provider's claim on the offer and the requester's sold revision. */
 	publicListing?: { claimEventId?: string | null; soldEventId?: string | null; error?: string | null };
 	settlement: Record<string, unknown> | null;
