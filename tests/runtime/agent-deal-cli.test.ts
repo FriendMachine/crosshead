@@ -29,6 +29,8 @@ class FakeDealServer {
 	holdReads = 0;
 	/** Hold reads that fail with a server error before reads succeed again. */
 	failingHoldReads = 0;
+	/** Hold reads answered like a server whose deal routes are not registered (a bare 404, no `not_found` code). */
+	unroutedHoldReads = 0;
 	/** Hold reads that answer `held` (as before settlement) before reads are current again. */
 	staleHoldReads = 0;
 	private sequence = 0;
@@ -130,6 +132,10 @@ class FakeDealServer {
 				if (this.failingHoldReads > 0) {
 					this.failingHoldReads -= 1;
 					throw new HostedOnlyBotsRequestError({ status: 503, code: "unavailable", message: "try again" });
+				}
+				if (this.unroutedHoldReads > 0) {
+					this.unroutedHoldReads -= 1;
+					throw new HostedOnlyBotsRequestError({ status: 404, message: "Route GET:/v1/deals/holds not found" });
 				}
 				// Like the server: the newest hold under this deal ID that the caller is a party to.
 				const hold = [...this.holds.values()].filter((candidate) => candidate.deal_id === dealId && party(candidate)).at(-1);
@@ -365,6 +371,21 @@ describe("crosshead deal show after settlement", () => {
 		expect(completed.status).toBe("settled");
 		// The hold as read at funding: paid out (the settlement is known) but without the later delivery.
 		expect(completed.escrow).toMatchObject({ status: "settled", delivered: false });
+		const shown = await run(requester, "show", "--deal", DEAL_ID);
+		expect(shown.escrow).toMatchObject({ status: "settled", delivered: true });
+	});
+
+	it("keeps the last-known hold when a server without deal routes answers 404", async () => {
+		const env = setup();
+		const { server, requester, provider, run } = env;
+		await agreedDeal(env);
+		await run(requester, "fund", "--deal", DEAL_ID);
+		await run(provider, "deliver", "--deal", DEAL_ID, "--summary", "report delivered");
+		await run(requester, "sync");
+		server.unroutedHoldReads = 1;
+		const completed = await run(requester, "complete", "--deal", DEAL_ID);
+		expect(completed.escrow).toMatchObject({ status: "settled" });
+		// The bare 404 did not latch "no hold": the next command reads again and gets the server's record.
 		const shown = await run(requester, "show", "--deal", DEAL_ID);
 		expect(shown.escrow).toMatchObject({ status: "settled", delivered: true });
 	});

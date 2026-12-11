@@ -171,8 +171,9 @@ export const dealInboxEntry = (item: Record<string, unknown>): DealInboxEntry | 
 	const contextId = event.contextId;
 	if (!isAgentDealId(contextId)) return null;
 	const unread = item.status === "unread";
-	const actorNpub = (event.actor as Record<string, unknown> | null | undefined)?.npub;
-	const senderNpub = typeof item.senderNpub === "string" ? item.senderNpub : typeof actorNpub === "string" ? actorNpub : null;
+	// Only the sender the server attests; the event's own actor field is whatever the sender wrote. Without it, the
+	// item is not treated as coming from anyone (deal handoffs then stay unread).
+	const senderNpub = typeof item.senderNpub === "string" ? item.senderNpub : null;
 	if (event.eventType === "negotiation") {
 		const dealEvent = (event.negotiation as Record<string, unknown> | null | undefined)?.dealEvent;
 		if (validateSignedAgentDealEvent(dealEvent).length > 0) return null;
@@ -392,7 +393,9 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				if (!hold) return;
 				record.hold = hold;
 			} catch (error) {
-				if (!(error instanceof HostedOnlyBotsRequestError && error.status === 404)) return;
+				// Only the deal routes' own "no hold" answer: a server with deals switched off also answers 404 (route not
+				// registered), and that must not wipe a funded deal's last-known hold.
+				if (!(error instanceof HostedOnlyBotsRequestError && error.status === 404 && error.code === "not_found")) return;
 				record.hold = null;
 				record.settledHoldRead = true;
 			}
