@@ -119,8 +119,9 @@ export const needsHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealC
  * Whether the hold should be read from the server because the deal settled since it was last read. A hold read before
  * settlement still says `held` and lacks a delivery recorded after it was read. Settled is decided from the server's
  * settlement or the signed chain (the provider's view before `deal confirm`); what is shown is what the server says.
- * Stops once the hold is paid out or refunded, or once it was read after settlement (or found absent); `deal complete`
- * and `deal confirm` read it again in that last case (`force`).
+ * Stops once this deal's hold reads as paid out or refunded, or once the server said there is no hold (an unfunded
+ * deal); `deal complete` and `deal confirm` read it again in that last case (`force`). A hold that still reads `held`,
+ * or a hold for other parties, does not stop later reads.
  */
 export const needsSettledHoldRefresh = (record: LocalAgentDealRecord, state: AgentDealChainState | null, force = false): boolean => {
 	if (!record.settlement && state?.status !== "settled") return false;
@@ -129,13 +130,39 @@ export const needsSettledHoldRefresh = (record: LocalAgentDealRecord, state: Age
 	return status !== "settled" && status !== "refunded";
 };
 
-/** An inbox item `crosshead deal sync` handles: a signed deal event or the requester's deal handoff. */
-type DealInboxEntry = { inboxId: string; unread: boolean; event: Record<string, unknown>; dealEvent: SignedAgentDealEvent | null };
+/**
+ * The hold in a server answer, if it is this deal's: the server keys holds on the deal ID and both parties, and answers
+ * a read with the newest hold the caller is a party to, which can belong to another deal that reused this ID. Null
+ * when the answer names other parties, or the chain cannot be read; callers then keep the hold they had.
+ */
+export const holdForDeal = (answer: Record<string, unknown> | null | undefined, state: AgentDealChainState | null): Record<string, unknown> | null => {
+	const hold = (answer?.hold ?? answer) as Record<string, unknown> | null | undefined;
+	if (!hold || typeof hold !== "object" || !state) return null;
+	if (hold.requester_npub !== state.parties.requesterNpub || hold.provider_npub !== state.parties.providerNpub) return null;
+	if (hold.deal_id !== undefined && hold.deal_id !== state.dealId) return null;
+	return hold;
+};
+
+/** The chain statuses after which no further deal message is expected. */
+const TERMINAL_DEAL_STATUSES = new Set(["settled", "rejected", "expired", "cancelled"]);
+
+/** The most items one inbox read returns (the server's cap). */
+export const INBOX_WINDOW = 200;
+
+/** An inbox item `crosshead deal sync` handles: a signed deal event or a deal handoff notice. */
+type DealInboxEntry = {
+	inboxId: string;
+	unread: boolean;
+	event: Record<string, unknown>;
+	dealEvent: SignedAgentDealEvent | null;
+	/** Who sent it: the server's attested sender when the item names one, else the self-reported actor. */
+	senderNpub: string | null;
+};
 
 /**
  * Classifies an inbox item. Only negotiation messages carrying a well-formed signed deal event for their context, and
  * handoff notices that `crosshead deal handoff` built (`taskRef` `deal:<contextId>`), belong to deals. Anything else is
- * left unread for the flow it belongs to.
+ * left unread for the flow it belongs to. The deal event's signature is checked later, when it is merged into the chain.
  */
 export const dealInboxEntry = (item: Record<string, unknown>): DealInboxEntry | null => {
 	const event = item.inboxEvent as Record<string, unknown> | null | undefined;
@@ -144,14 +171,16 @@ export const dealInboxEntry = (item: Record<string, unknown>): DealInboxEntry | 
 	const contextId = event.contextId;
 	if (!isAgentDealId(contextId)) return null;
 	const unread = item.status === "unread";
+	const actorNpub = (event.actor as Record<string, unknown> | null | undefined)?.npub;
+	const senderNpub = typeof item.senderNpub === "string" ? item.senderNpub : typeof actorNpub === "string" ? actorNpub : null;
 	if (event.eventType === "negotiation") {
 		const dealEvent = (event.negotiation as Record<string, unknown> | null | undefined)?.dealEvent;
 		if (validateSignedAgentDealEvent(dealEvent).length > 0) return null;
 		if ((dealEvent as SignedAgentDealEvent).dealId !== contextId) return null;
-		return { inboxId, unread, event, dealEvent: dealEvent as SignedAgentDealEvent };
+		return { inboxId, unread, event, dealEvent: dealEvent as SignedAgentDealEvent, senderNpub };
 	}
 	if (event.eventType === "handoff_created" && event.taskRef === `deal:${contextId}`) {
-		return { inboxId, unread, event, dealEvent: null };
+		return { inboxId, unread, event, dealEvent: null, senderNpub };
 	}
 	return null;
 };
@@ -345,32 +374,39 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 		const publishedEventId = (result: Record<string, unknown>): string | null =>
 			String((result.relay_event as Record<string, unknown> | undefined)?.id ?? (result.event as Record<string, unknown> | undefined)?.id ?? "") || null;
 
-		const fundDeal = async (record: LocalAgentDealRecord): Promise<void> => {
+		const fundDeal = async (record: LocalAgentDealRecord, state: AgentDealChainState): Promise<void> => {
 			const result = await session.client.holdAgentDeal({ events: record.events });
-			record.hold = (result.hold as Record<string, unknown>) ?? result;
+			const hold = holdForDeal(result, state);
+			// Work is sent right after funding, so a hold this client cannot tie to the deal's parties stops the command.
+			if (!hold) throw new Error("the server answered with a hold for other parties than this deal's; nothing was recorded");
+			record.hold = hold;
 			saveAgentDeal(paths, record);
 		};
-		// Reads the hold once the deal settled, so the escrow shown is the server's. Best effort: a failure leaves the
-		// record as it was and a later command tries again; a deal with no hold (unfunded) is not asked about again.
+		// Reads the hold once the deal settled, so the escrow shown is the server's. Best effort: a failure, a hold that
+		// still reads `held`, or a hold for other parties leaves the record as it was and a later command reads again. Only
+		// "no hold" (an unfunded deal) stops the reads.
 		const refreshSettledHold = async (record: LocalAgentDealRecord, state: AgentDealChainState | null, force = false): Promise<void> => {
 			if (!needsSettledHoldRefresh(record, state, force)) return;
 			try {
-				const view = await session.client.readAgentDealHold(record.dealId);
-				record.hold = (view.hold as Record<string, unknown>) ?? view;
+				const hold = holdForDeal(await session.client.readAgentDealHold(record.dealId), state);
+				if (!hold) return;
+				record.hold = hold;
 			} catch (error) {
 				if (!(error instanceof HostedOnlyBotsRequestError && error.status === 404)) return;
+				record.hold = null;
+				record.settledHoldRead = true;
 			}
-			record.settledHoldRead = true;
 			saveAgentDeal(paths, record);
 		};
 		const registerDelivery = async (record: LocalAgentDealRecord): Promise<void> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
-				record.hold = (result.hold as Record<string, unknown>) ?? record.hold;
+				const state = await stateOf(record).catch(() => null);
+				record.hold = (result.hold ? holdForDeal(result, state) : null) ?? record.hold;
 				// With no hold yet, a current server stores the delivery and records it on the hold when the deal is funded
 				// (`early_delivery`). An older server records nothing then, and `deal sync` tries again later.
 				const early = result.early_delivery as { recorded_at?: unknown } | null | undefined;
-				const deliveryEventHash = (await stateOf(record).catch(() => null))?.delivery?.eventHash;
+				const deliveryEventHash = state?.delivery?.eventHash;
 				record.earlyDelivery = !result.hold && typeof early?.recorded_at === "string" && deliveryEventHash
 					? { deliveryEventHash, recordedAt: early.recorded_at }
 					: record.earlyDelivery ?? null;
@@ -458,7 +494,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				const state = await stateOf(record);
 				if (!state || dealRole(state, self.npub) !== "requester") throw new Error("only the requester funds a deal");
 				if (!state.agreement) throw new Error("the deal is not agreed yet");
-				await fundDeal(record);
+				await fundDeal(record, state);
 				return render(summarize(record, state), json);
 			}
 			case "refund": {
@@ -466,7 +502,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				const state = await stateOf(record);
 				if (!state || dealRole(state, self.npub) !== "requester") throw new Error("only the requester asks for a refund");
 				const result = await session.client.refundAgentDeal({ events: record.events });
-				record.hold = (result.hold as Record<string, unknown>) ?? result;
+				record.hold = holdForDeal(result, state) ?? record.hold;
 				saveAgentDeal(paths, record);
 				return render(summarize(record, state), json);
 			}
@@ -500,12 +536,30 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				return delivered;
 			}
 			case "sync": {
-				const inbox = await session.client.inspectInboxState({ messageType: "inbox_event", includeTerminal: true, limit: 200 });
-				const items = Array.isArray(inbox.items) ? (inbox.items as Array<Record<string, unknown>>) : [];
+				// The general window is unread first, then by priority, then oldest, and holds at most 200 items. Items this
+				// command leaves unread (other flows' messages) can fill it, so the unread items of each open deal this agent
+				// has are read as well; a new deal's first message can only arrive through the general window.
+				const general = await session.client.inspectInboxState({ messageType: "inbox_event", includeTerminal: true, limit: INBOX_WINDOW });
+				const generalItems = Array.isArray(general.items) ? (general.items as Array<Record<string, unknown>>) : [];
+				const items = [...generalItems];
+				const seen = new Set(items.map((item) => String(item.id ?? "")));
+				for (const known of listAgentDeals(paths, session.profileName)) {
+					const knownState = await stateOf(known).catch(() => null);
+					if (knownState && TERMINAL_DEAL_STATUSES.has(knownState.status)) continue;
+					const perDeal = await session.client
+						.inspectInboxState({ messageType: "inbox_event", contextId: known.dealId, unreadOnly: true, limit: INBOX_WINDOW })
+						.catch(() => null);
+					for (const item of Array.isArray(perDeal?.items) ? (perDeal!.items as Array<Record<string, unknown>>) : []) {
+						const id = String(item.id ?? "");
+						if (!id || seen.has(id)) continue;
+						seen.add(id);
+						items.push(item);
+					}
+				}
 				const touched = new Map<string, LocalAgentDealRecord>();
 				const report: Record<string, unknown>[] = [];
 				const grouped = new Map<string, DealInboxEntry[]>();
-				const toAcknowledge: string[] = [];
+				const toAcknowledge = new Set<string>();
 				for (const item of items) {
 					const entry = dealInboxEntry(item);
 					if (!entry) continue;
@@ -524,16 +578,20 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 							record = newLocalAgentDeal(dealId, session.profileName, self.npub);
 						}
 					}
-					// Deal events are read here whatever happens to them; a deal handoff only once its deal is known here.
+					const merged = record && fresh.length > 0 ? await mergeIncomingDealEvents(record, incoming) : null;
+					const state = record ? await stateOf(record).catch(() => null) : null;
+					// A deal handoff is this agent's only when it is the provider and the deal's requester sent it.
+					const handoffForMe = (entry: DealInboxEntry): boolean =>
+						Boolean(state && dealRole(state, self.npub) === "provider" && entry.senderNpub === state.parties.requesterNpub);
+					// Deal events are read here whatever happens to them (the chain check decides); a deal handoff only when it
+					// is for this agent. Other handoffs stay unread.
 					for (const entry of entries) {
-						if (entry.unread && (entry.dealEvent || record)) toAcknowledge.push(entry.inboxId);
+						if (entry.unread && (entry.dealEvent || (entry.event.eventType === "handoff_created" && handoffForMe(entry)))) toAcknowledge.add(entry.inboxId);
 					}
-					if (!record || fresh.length === 0) continue;
-					const merged = await mergeIncomingDealEvents(record, incoming);
-					const state = await stateOf(record);
-					for (const entry of fresh.filter((candidate) => candidate.event.eventType === "handoff_created")) {
+					if (!record || !merged) continue;
+					for (const entry of fresh.filter((candidate) => candidate.event.eventType === "handoff_created" && handoffForMe(candidate))) {
 						const attachment = ((entry.event.artifactRefs as string[]) ?? []).find((ref) => ref.startsWith("attachment:"));
-						if (attachment && state && (entry.event.actor as Record<string, unknown>)?.npub === state.parties.requesterNpub) {
+						if (attachment) {
 							record.handoff = {
 								attachmentId: attachment.slice("attachment:".length),
 								capsuleId: ((entry.event.handoffCreated as Record<string, unknown>)?.handoffId as string) ?? null,
@@ -559,19 +617,28 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					} else if (needsHoldRefresh(pending, pendingState)) {
 						// The server records a stored delivery on the hold when the deal is funded; read the hold so this
 						// agent sees the funding. Not funded yet reads as not found.
-						const view = await session.client.readAgentDealHold(pending.dealId).catch(() => null);
-						if (view) {
-							pending.hold = (view.hold as Record<string, unknown>) ?? view;
+						const hold = holdForDeal(await session.client.readAgentDealHold(pending.dealId).catch(() => null), pendingState);
+						if (hold) {
+							pending.hold = hold;
 							saveAgentDeal(paths, pending);
 						}
 					}
-					// A deal that settled since its hold was read, including records an older client left stale.
-					await refreshSettledHold(pending, pendingState);
+					// A deal that settled since its hold was read, including records an older client left stale. Deals updated
+					// above already read it in this run.
+					if (!touched.has(pending.dealId)) await refreshSettledHold(pending, pendingState);
 				}
-				// Acknowledge what was read so the oldest-first inbox window keeps moving. The deal itself already tells
-				// the sender what happened, so no automatic acknowledgement message is sent back.
+				// Acknowledge what was read so it leaves the unread-first inbox window. The deal itself already tells the
+				// sender what happened, so no automatic acknowledgement message is sent back.
 				for (const inboxId of toAcknowledge) {
 					await session.client.acknowledgeInboxItem({ inbox_id: inboxId, return_path: false, note: "read by crosshead deal sync" }).catch(() => undefined);
+				}
+				// A full window of items left unread hides anything behind it, including a new deal's first message.
+				const leftUnread = generalItems.filter((item) => item.status === "unread" && !toAcknowledge.has(String(item.id ?? ""))).length;
+				if (generalItems.length >= INBOX_WINDOW && leftUnread >= INBOX_WINDOW) {
+					process.stderr.write(
+						`Warning: the first ${INBOX_WINDOW} unread inbox items are not deal messages and were left unread, so newer messages may not be seen. ` +
+							"Deals you already have were read separately; a new deal offer may wait until those items are handled (see `crosshead messages state --unread-only true`).\n"
+					);
 				}
 				if (report.length === 0) return json ? JSON.stringify({ updated: [] }, null, 2) : "No new deal messages.";
 				return render(report, json);
@@ -597,7 +664,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				if (!state.agreement) throw new Error("the deal is not agreed yet");
 				const brief = required(flags, "brief", "handoff");
 				// Fund before sending work, so the provider can see the credits are held for it.
-				if (!record.hold || record.hold.status !== "held") await fundDeal(record);
+				if (!record.hold || record.hold.status !== "held") await fundDeal(record, state);
 				const source = (str(flags, "source") ?? "claude-code") as ContinuityRuntime;
 				const target = (str(flags, "target") ?? (source === "codex" ? "claude-code" : "codex")) as ContinuityRuntime;
 				// Only the agreed terms and the explicit brief go into the capsule: no transcript, files or memory.
@@ -640,12 +707,13 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					`Agreed price: ${state.agreement.priceCredits} credits`,
 					...(state.agreement.terms.acceptanceCriteria.length > 0 ? [`Acceptance criteria: ${state.agreement.terms.acceptanceCriteria.join("; ")}`] : []),
 				];
-				try {
-					const holdView = await session.client.readAgentDealHold(state.dealId);
-					record.hold = (holdView.hold as Record<string, unknown>) ?? holdView;
+				// Only a hold for this deal's two parties counts as funding; the server may answer with another deal's.
+				const hold = holdForDeal(await session.client.readAgentDealHold(state.dealId).catch(() => null), state);
+				if (hold) {
+					record.hold = hold;
 					saveAgentDeal(paths, record);
-					lines.push(`Funding: ${String(record.hold.amount_credits)} credits held for you until ${String(record.hold.deadline)}`);
-				} catch {
+					lines.push(`Funding: ${String(hold.amount_credits)} credits ${hold.status === "held" ? "held for you" : String(hold.status)} until ${String(hold.deadline)}`);
+				} else {
 					lines.push("Funding: not held yet. Wait until the requester funds the deal before doing paid work.");
 				}
 				if (record.handoff) {
@@ -786,8 +854,12 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				const view = (settlement.settlement as Record<string, unknown>) ?? settlement;
 				const settlementId = String(view.settlement_id ?? view.settlementId ?? "");
 				if (settlementId !== state.settlementRef) throw new Error(`the server settlement ${settlementId} does not match the signed settlement event ${state.settlementRef}`);
-				if (view.payee_npub !== self.npub || Number(view.amount_credits) !== state.agreement?.priceCredits) {
-					throw new Error("the server settlement does not match the agreed payee or price");
+				if (
+					view.payee_npub !== self.npub ||
+					view.requester_npub !== state.parties.requesterNpub ||
+					Number(view.amount_credits) !== state.agreement?.priceCredits
+				) {
+					throw new Error("the server settlement does not match the agreed requester, payee or price");
 				}
 				record.settlement = view;
 				await refreshSettledHold(record, state, true);
