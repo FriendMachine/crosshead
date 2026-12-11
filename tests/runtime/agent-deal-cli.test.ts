@@ -420,6 +420,25 @@ describe("crosshead deal show after settlement", () => {
 		expect(current.escrow).toMatchObject({ status: "settled", delivered: true });
 	});
 
+	it("does not count another deal's hold under the same ID as funding when the provider starts", async () => {
+		const env = setup();
+		const { server, provider, other, run } = env;
+		await agreedDeal(env);
+		server.putHold({
+			deal_id: DEAL_ID,
+			requester_npub: other.npub,
+			provider_npub: provider.npub,
+			amount_credits: 100,
+			status: "held",
+			deadline: new Date(Date.now() + 3_600_000).toISOString(),
+			delivered_at: null,
+			created_at: new Date().toISOString(),
+		});
+		const started = await run(provider, "start", "--deal", DEAL_ID);
+		expect(started.brief).toContain("Funding: not held yet. Wait until the requester funds the deal before doing paid work.");
+		expect(started.escrow).toBeNull();
+	});
+
 	it("refuses to confirm a settlement whose requester is not the deal's", async () => {
 		const env = setup();
 		const { server, requester, provider, other, run } = env;

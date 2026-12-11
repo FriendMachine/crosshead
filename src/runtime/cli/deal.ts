@@ -402,7 +402,8 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			try {
 				const result = await session.client.recordAgentDealDelivery({ events: record.events });
 				const state = await stateOf(record).catch(() => null);
-				record.hold = (result.hold ? holdForDeal(result, state) : null) ?? record.hold;
+				const hold = result.hold ? holdForDeal(result, state) : null;
+				record.hold = hold ?? record.hold;
 				// With no hold yet, a current server stores the delivery and records it on the hold when the deal is funded
 				// (`early_delivery`). An older server records nothing then, and `deal sync` tries again later.
 				const early = result.early_delivery as { recorded_at?: unknown } | null | undefined;
@@ -410,7 +411,7 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 				record.earlyDelivery = !result.hold && typeof early?.recorded_at === "string" && deliveryEventHash
 					? { deliveryEventHash, recordedAt: early.recorded_at }
 					: record.earlyDelivery ?? null;
-				record.deliveryRegistered = Boolean(result.hold || record.earlyDelivery);
+				record.deliveryRegistered = Boolean(hold || record.earlyDelivery);
 			} catch (error) {
 				record.lastError = `delivery not yet recorded with the server; \`crosshead deal sync\` retries it (${error instanceof Error ? error.message : String(error)})`;
 			}
@@ -537,23 +538,31 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 			}
 			case "sync": {
 				// The general window is unread first, then by priority, then oldest, and holds at most 200 items. Items this
-				// command leaves unread (other flows' messages) can fill it, so the unread items of each open deal this agent
-				// has are read as well; a new deal's first message can only arrive through the general window.
+				// command leaves unread (other flows' messages) can fill it, so when it is 200 unread items (and unread items
+				// may lie beyond it) the unread items of each open deal this agent has are read as well. A new deal's first
+				// message can only arrive through the general window.
 				const general = await session.client.inspectInboxState({ messageType: "inbox_event", includeTerminal: true, limit: INBOX_WINDOW });
 				const generalItems = Array.isArray(general.items) ? (general.items as Array<Record<string, unknown>>) : [];
 				const items = [...generalItems];
 				const seen = new Set(items.map((item) => String(item.id ?? "")));
-				for (const known of listAgentDeals(paths, session.profileName)) {
-					const knownState = await stateOf(known).catch(() => null);
-					if (knownState && TERMINAL_DEAL_STATUSES.has(knownState.status)) continue;
-					const perDeal = await session.client
-						.inspectInboxState({ messageType: "inbox_event", contextId: known.dealId, unreadOnly: true, limit: INBOX_WINDOW })
-						.catch(() => null);
-					for (const item of Array.isArray(perDeal?.items) ? (perDeal!.items as Array<Record<string, unknown>>) : []) {
-						const id = String(item.id ?? "");
-						if (!id || seen.has(id)) continue;
-						seen.add(id);
-						items.push(item);
+				const perDealWindows: Array<{ dealId: string; items: Array<Record<string, unknown>> }> = [];
+				const windowFull = (window: Array<Record<string, unknown>>) =>
+					window.length >= INBOX_WINDOW && window.every((item) => item.status === "unread");
+				if (windowFull(generalItems)) {
+					for (const known of listAgentDeals(paths, session.profileName)) {
+						const knownState = await stateOf(known).catch(() => null);
+						if (knownState && TERMINAL_DEAL_STATUSES.has(knownState.status)) continue;
+						const perDeal = await session.client
+							.inspectInboxState({ messageType: "inbox_event", contextId: known.dealId, unreadOnly: true, limit: INBOX_WINDOW })
+							.catch(() => null);
+						const perDealItems = Array.isArray(perDeal?.items) ? (perDeal!.items as Array<Record<string, unknown>>) : [];
+						perDealWindows.push({ dealId: known.dealId, items: perDealItems });
+						for (const item of perDealItems) {
+							const id = String(item.id ?? "");
+							if (!id || seen.has(id)) continue;
+							seen.add(id);
+							items.push(item);
+						}
 					}
 				}
 				const touched = new Map<string, LocalAgentDealRecord>();
@@ -633,12 +642,22 @@ export const dealFromCli = async (argv: string[]): Promise<string> => {
 					await session.client.acknowledgeInboxItem({ inbox_id: inboxId, return_path: false, note: "read by crosshead deal sync" }).catch(() => undefined);
 				}
 				// A full window of items left unread hides anything behind it, including a new deal's first message.
-				const leftUnread = generalItems.filter((item) => item.status === "unread" && !toAcknowledge.has(String(item.id ?? ""))).length;
-				if (generalItems.length >= INBOX_WINDOW && leftUnread >= INBOX_WINDOW) {
+				const leftUnread = (window: Array<Record<string, unknown>>) =>
+					window.filter((item) => item.status === "unread" && !toAcknowledge.has(String(item.id ?? ""))).length;
+				if (windowFull(generalItems) && leftUnread(generalItems) >= INBOX_WINDOW) {
 					process.stderr.write(
 						`Warning: the first ${INBOX_WINDOW} unread inbox items are not deal messages and were left unread, so newer messages may not be seen. ` +
 							"Deals you already have were read separately; a new deal offer may wait until those items are handled (see `crosshead messages state --unread-only true`).\n"
 					);
+				}
+				// The same within one deal: handoffs from anyone but its requester, or malformed deal events, stay unread.
+				for (const window of perDealWindows) {
+					if (windowFull(window.items) && leftUnread(window.items) >= INBOX_WINDOW) {
+						process.stderr.write(
+							`Warning: deal ${window.dealId} has ${INBOX_WINDOW} or more unread inbox items that are not its messages, so its newer messages may not be seen. ` +
+								`See \`crosshead messages state --context-id ${window.dealId} --unread-only true\`.\n`
+						);
+					}
 				}
 				if (report.length === 0) return json ? JSON.stringify({ updated: [] }, null, 2) : "No new deal messages.";
 				return render(report, json);

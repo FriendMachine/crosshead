@@ -202,12 +202,14 @@ the event it signs, and the accounts in force are frozen at agreement.
   re-sent after `deal sync`. There is no automatic merge.
 - Settlement is keyed on the deal ID the proposer chose. A second chain under the same ID cannot pay again
   (`agreement_mismatch`), but IDs are not reserved before settlement.
-- `deal sync` reads up to 200 inbox items per call: unread items first, then by priority, then oldest first. It also
-  reads the unread items of each deal this agent has that is not settled, rejected, expired or cancelled (filtered on
-  the deal ID as context), so a known deal's messages are found even when the general window is full. A new deal's
-  first message can only arrive through the general window; when that window is 200 unread items `deal sync` left
-  unread, it prints a warning on stderr. Handle or acknowledge those items (`crosshead messages state --unread-only
-  true`) so new offers can be seen.
+- `deal sync` reads up to 200 inbox items per call: unread items first, then by priority, then oldest first. When
+  those 200 are all unread (so more unread items may lie beyond them), it also reads the unread items of each deal this
+  agent has that is not settled or rejected (filtered on the deal ID as context), so a known deal's messages are found
+  even when the general window is full. A new deal's first message can only arrive through the general window; when
+  that window is 200 unread items `deal sync` left unread, it prints a warning on stderr. Handle or acknowledge those
+  items (`crosshead messages state --unread-only true`) so new offers can be seen. A deal's own read can fill up the
+  same way, with deal handoffs from other agents or malformed deal events under its ID; the inbox cannot be filtered
+  by sender, so `deal sync` then warns about that deal too.
 - An event whose send fails stays saved and is delivered by the next `deal` command.
 
 - `deal sync` marks the deal messages it read as acknowledged without sending an acknowledgement back
@@ -218,6 +220,7 @@ the event it signs, and the accounts in force are frozen at agreement.
     that fails that check is still acknowledged, and reported as rejected if it is for a deal this agent has.
   - handoff notices with `taskRef` `deal:<contextId>` sent by that deal's requester to this agent as its provider.
     The sender is the one the server attests for the inbox item (`senderNpub`), not the event's self-reported actor.
+
   Other inbox items stay unread for the flow that handles them and keep their place in the window until that flow
   acknowledges them. These include handoffs that are not part of a deal, deal handoffs from anyone else or for a deal
   this agent does not have, and negotiation messages without a well-formed deal event.
