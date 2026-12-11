@@ -59,7 +59,13 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const baseURL = `http://127.0.0.1:${server.address().port}/v1`;
-const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"), XDG_CACHE_HOME: path.join(root, "cache"),
+// On first run OpenCode installs @opencode-ai/plugin into its config dir with npm's
+// Arborist and reads npm config. With npm's default audit on, the cross-spawn advisories
+// published from 2026-12-01 make Arborist check each of the ~12k published
+// @opencode-ai/plugin versions. That takes about a minute of CPU before the plugin
+// loads, which can exceed the 90 s turn timeout. Skipping the audit does not change
+// which packages are installed.
+const env = { ...process.env, npm_config_audit: "false", HOME: root, XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"), XDG_CACHE_HOME: path.join(root, "cache"),
   HERMES_HOME: path.join(root, "hermes"), TERMINAL_CWD: project, CROSSHEAD_HOME: home, CROSSHEAD_HOT_SYNC_ENABLED: "false", OPENCODE_DISABLE_MODELS_FETCH: "true", OPENCODE_DISABLE_AUTOUPDATE: "true", DO_NOT_TRACK: "1" };
 const run = async (label, executable, args) => {
   const child = spawn(executable, args, { cwd: activeProject, env: { ...env, TERMINAL_CWD: activeProject }, stdio: ["ignore", "pipe", "pipe"] });
