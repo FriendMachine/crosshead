@@ -30,6 +30,8 @@ const env = { PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`, TMP
 	ANTHROPIC_API_KEY: 'fixture-only', ANTHROPIC_AUTH_TOKEN: 'fixture-only', FIXTURE_API_KEY: 'fixture-only' };
 let stage = 'capture', requests = [], cleanup = async () => {};
 const publicInstall=process.env.CROSSHEAD_TEST_INSTALL_SOURCE==='public';
+const historyReplay=process.argv.includes('--memory-history');
+if(historyReplay) env.CROSSHEAD_CAPTURE_SOURCE_EVIDENCE='0';
 let publishedCli=null, baselineCli=null;
 const marker = 'duration-fixture-8427';
 const finding = `Finding ${marker}: serialize durations as decimal nanosecond strings. Zero is valid; negative durations are rejected. Do not convert to floating-point milliseconds. Next validate the transport round trip.`;
@@ -120,7 +122,7 @@ try {
 	const { stopDetachedRuntimeDaemon } = fromInstalled('./dist/runtime/local-runtime.js');
 	cleanup = () => stopDetachedRuntimeDaemon(home);
 	const key = generateSecretKey(), now = new Date().toISOString(), paths = persistence.ensureRuntimeHomeLayout(home);
-	persistence.saveProfile(paths, { name: 'default', apiBase: 'https://crosshead.invalid', npub: nip19.npubEncode(getPublicKey(key)), memoryMode: 'assist', workspaceScope: 'repo', features: { feedback: false, relay: false, coldSync: false, autoWarmPromotion: false }, secureStoreMode: 'file', createdAt: now, updatedAt: now });
+	persistence.saveProfile(paths, { name: 'default', apiBase: historyReplay ? 'http://127.0.0.1:0' : 'https://crosshead.invalid', npub: nip19.npubEncode(getPublicKey(key)), memoryMode: 'assist', workspaceScope: 'repo', features: { feedback: false, relay: false, coldSync: false, autoWarmPromotion: false }, secureStoreMode: 'file', createdAt: now, updatedAt: now });
 	persistence.saveSecret(paths, 'default', { nsec: nip19.nsecEncode(key), session: null });
 	if(publicInstall){
 		const profileBefore=readFileSync(path.join(paths.profiles,'default.json'),'utf8');
@@ -145,7 +147,7 @@ try {
 		await new Promise(resolve => setTimeout(resolve, 100));
 	}
 	assert(requests.some(r => r.stage === 'capture' && JSON.stringify(r.body).includes('Crosshead hooks automatically capture')), 'Claude did not load installed hooks');
-	results.checks.push('real Claude host loaded installed hooks', 'assistant finding captured durably while hosted service unavailable');
+	results.checks.push('real Claude host loaded installed hooks', historyReplay ? 'assistant finding captured locally' : 'assistant finding captured durably while hosted service unavailable');
 	await cleanup(); stage = 'cross';
 	await run('codex-fresh', path.join(home, 'bin/codex'), ['exec', '--skip-git-repo-check', '--dangerously-bypass-hook-trust', '--sandbox', 'read-only', '--json', 'Continue the duration investigation.']);
 	assert(requests.some(r => r.stage === 'cross' && JSON.stringify(r.body).includes(marker)), 'Fresh Codex did not receive Claude finding');
@@ -154,6 +156,13 @@ try {
 	await run('claude-fresh', path.join(home, 'bin/claude'), ['-p', 'Recall the duration encoding boundary decisions.', '--model', 'claude-fixture', '--tools', '', '--output-format', 'json']);
 	assert(requests.some(r => r.stage === 'fresh' && JSON.stringify(r.body).includes(marker)), 'Fresh Claude session did not receive prior finding');
 	results.checks.push('fresh Claude session after daemon restart recalls finding');
+	if(historyReplay) {
+		const { runHistory } = await import('./smoke-memory-history.mjs');
+		results.history = await runHistory({ client, fromInstalled, project, home, output, run, cleanup, cli,
+			config:{ stateDir:paths.state, origin:'http://127.0.0.1:0', npub:nip19.npubEncode(getPublicKey(key)), nsec:nip19.nsecEncode(key), profileName:'default' },
+			start:name=>{stage=name;}, received:name=>requests.filter(r=>r.stage===name && !r.path.includes('count_tokens')).map(r=>JSON.stringify(r.body))
+		});
+	}
 	await run('adapter-reinstall', process.execPath, [cli, ...installClaude]);
 	await run('uninstall-claude', process.execPath, [cli, 'uninstall', 'claude-code', '--home', home, '--claude-home', claudeHome]);
 	await run('uninstall-codex', process.execPath, [cli, 'uninstall', 'codex', '--home', home, '--codex-home', codexHome]);
