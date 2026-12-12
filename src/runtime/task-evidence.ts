@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 import { closeSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync, readFileSync } from "fs";
 import path from "path";
+import { parseBasis, type FindingBasis } from "./finding-basis";
 import { normalizeWorkspaceGitState, sourceFilePath, type WorkspaceGitState } from "./workspace-state";
 
 // Evidence is a quote of an observed source, never a verified claim or a new
@@ -16,6 +17,7 @@ export type TaskSource = {
   dirty?: boolean;
 };
 export type TaskEvidence = {
+  basis?: FindingBasis;
   version: 1;
   sources: TaskSource[];
   coverage: "bounded" | "unavailable";
@@ -254,8 +256,9 @@ export const normalizeTaskEvidence = (value: unknown): TaskEvidence | undefined 
     return source && !sensitive.test(source) && /^[a-f0-9]{64}$/.test(sha256) && !sources.some(kept => kept.sha256 === sha256) ? [{ source, sha256 }] : [];
   }).filter((entry, index, all) => all.findIndex(other => other.sha256 === entry.sha256) === index).slice(-MAX_OMITTED_SOURCES);
   const workspace = normalizeWorkspaceGitState(item.workspace);
+  const basis = parseBasis(item.basis);
   return { version: 1, sources, coverage: item.coverage === "unavailable" ? "unavailable" : "bounded", omitted,
-    ...(omittedSources.length ? { omittedSources } : {}), ...(workspace ? { workspace } : {}) };
+    ...(omittedSources.length ? { omittedSources } : {}), ...(workspace ? { workspace } : {}), ...(basis ? { basis } : {}) };
 };
 
 /** Attach the workspace's git state, and stamp command output with the commit it ran at. */

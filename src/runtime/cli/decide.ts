@@ -12,13 +12,14 @@ const help = [
   'crosshead decide revisit <id> --reaffirm | --supersede "<choice>" | --exception "<choice>" --for-host <host>',
   "Revisits need --because and --origin. Include --evidence when reaffirming. Use --resolve <other-id,...> for concurrent changes.",
   "Preview by default. Only --approve with an explicit origin saves the record. References are shared with your signed project history.",
+  "Use --kind decision|preference|code|failure|cli|live and --verified-by <method> to document the basis.",
   "Common options include --workspace-root <dir>, --home <dir>, --profile <name> and --host codex|claude-code."
 ].join("\n");
 
 export function decideRequest(argv: string[]) {
   const { flags, positionals } = parseArgs(argv);
   const allowed = ["home","workspace-root","profile","host","origin","approve","reaffirm","supersede","exception",
-    "for-host","resolve","because","rejected","revisit-if","scope","evidence","revision","json"];
+    "kind","verified-by","for-host","resolve","because","rejected","revisit-if","scope","evidence","revision","json"];
   for (const [k,v] of Object.entries(flags)) {
     if (!allowed.includes(k)) throw new Error("Unknown decision flag --"+k);
     if (["approve","reaffirm","json"].includes(k) ? v !== true : typeof v !== "string" || !v.trim())
@@ -46,7 +47,7 @@ export function decideRequest(argv: string[]) {
       request:{ action, id, parent:revisit?id:undefined, resolve:csv("resolve"), origin:value("origin"),
         choice:revisit ? value("supersede") ?? value("exception") : positionals.join(" "),
         host:review ? host : value("for-host"), capture:review && !!capture, because:value("because"), rejected:value("rejected"), revisitIf:value("revisit-if"),
-        scope:csv("scope"), evidence:csv("evidence"), revision:value("revision"), approve:flags.approve === true } }
+        scope:csv("scope"), evidence:csv("evidence"), revision:value("revision"), kind:value("kind"), verifiedBy:value("verified-by"), approve:flags.approve === true } }
   };
 }
 

@@ -19,6 +19,7 @@ import { HOT_SCOPE_ALL } from "../protocol/memory";
 import { HANDOFF_IMPORT_COMMAND, IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 import { hotCheckpointUseKey, readHotUse } from "./hot-use";
 import { captureHotFinding, type HotCheckpointLastUsed, HOT_TURN_IN_PROGRESS, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
+import { classifyFinding, makeBasis } from "./finding-basis";
 import { decisionPointers, readDecisions } from "./decisions";
 import { sourceFilePath } from "./workspace-state";
 import { normalizeTaskEvidence } from "./task-evidence";
@@ -1009,7 +1010,13 @@ const buildHotState = (
     const finding = explicitMemory ?? importedHandoff ?? (toolEvidence ? HOT_TURN_IN_PROGRESS : null) ?? asString(payload.turnSummary) ?? asString(payload.turn_summary) ?? asString(payload.summary) ?? asString(assistant?.content) ?? summary;
     // Lifecycle acknowledgments describe transport, not findings. They must not
     // replace a completed turn's substantive checkpoint.
-    const evidence = normalizeTaskEvidence(payload.taskEvidence);
+    let evidence = normalizeTaskEvidence(payload.taskEvidence);
+    const kind = classifyFinding(finding) ?? (event.type === "turn.failed" ? "failure" : evidence?.sources.length ? "code" : undefined);
+    if (kind && !importedHandoff) {
+      const files = evidence?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
+      const basis = makeBasis(event.workspaceId,kind,files,explicitMemory ? "explicit save" : "observed turn",evidence?.workspace?.head ?? undefined);
+      evidence = { ...(evidence ?? {version:1,sources:[],coverage:"unavailable",omitted:0}), basis };
+    }
     if (explicitMemory || importedHandoff || evidence?.sources.length || (event.type !== "compact.started" && !/^(?:(?:Codex|Claude Code)\s+)?(?:session (?:started|ended)|(?:completed|failed) a hooked turn)[.!\s]/i.test(finding))) {
       // One imported handoff per workspace: a new import (or the same capsule again, from any
       // session) replaces the earlier one, so imports cannot crowd out the workspace's own history.
@@ -2330,7 +2337,7 @@ export class RuntimeLifecycleManager {
         if (event.type === "turn.started" && typeof event.payload.goal === "string" && event.payload.goal.trim()) {
           try {
             const all = readDecisions({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},event.workspaceId);
-            const lines = decisionPointers(all,event.runtime,event.payload.goal,this.recentDecisionPaths.get(key));
+            const lines = decisionPointers(all,event.runtime,event.payload.goal,this.recentDecisionPaths.get(key),event.workspaceId.slice(5));
             if (lines.length) result.decisionNotices = lines;
           } catch { warnings.push("Could not verify the project's decision history"); }
           this.recentDecisionPaths.delete(key);

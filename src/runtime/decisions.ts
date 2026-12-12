@@ -1,3 +1,4 @@
+import { checkBasis, makeBasis, parseBasis, type FindingBasis } from "./finding-basis";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { getHotSyncManager, hotSyncEnabled, type HotSyncConfig } from "./hot-sync-manager";
@@ -9,6 +10,7 @@ const actions = ["record", "reaffirm", "supersede", "exception"] as const;
 const origins = ["user", "observation", "proposal"] as const;
 const idPattern = /^[a-f0-9]{24}$/;
 export type Decision = {
+  basis?: FindingBasis;
   version: 1;
   id: string;
   date: string;
@@ -76,7 +78,7 @@ export function readDecisions(config: HotSyncConfig, workspace: string): Decisio
         !Array.isArray(data.parents) || data.parents.length > 8 || data.parents.some(p => !idPattern.test(p)) ||
         (data.action === "record") !== (data.parents.length === 0) || data.origin === "proposal")
       throw new Error("Invalid signed decision");
-    return { version:1, id:data.id, date:data.date, parents:data.parents, ...readFields({...data}) };
+    return { version:1, id:data.id, date:data.date, parents:data.parents, basis:parseBasis(data.basis), ...readFields({...data}) };
   });
   // Parentage, never timestamps, orders revisions. Reject missing and cyclic ancestry.
   const ordered: Decision[] = [];
@@ -124,10 +126,11 @@ export function decisionControl(config: HotSyncConfig, workspace: string, input:
     return d;
   };
   const signedBy = config.npub;
-  if (input.action === "list") return { signedBy, decisions:[...all].reverse().map(d => view(all,d)) };
+  const describe = (d:Decision) => ({...view(all,d), applicability:checkBasis(d.basis,workspace.slice(5),d.choice)});
+  if (input.action === "list") return { signedBy, decisions:[...all].reverse().map(describe) };
   if (input.action === "show") {
     const d = find(input.id);
-    return { signedBy, history:[...all].reverse().filter(x => rootOf(all,x).id === rootOf(all,d).id).map(x => view(all,x)) };
+    return { signedBy, history:[...all].reverse().filter(x => rootOf(all,x).id === rootOf(all,d).id).map(describe) };
   }
   const parent = input.parent === undefined ? undefined : find(input.parent);
   const action = input.action ?? "record";
@@ -151,7 +154,11 @@ export function decisionControl(config: HotSyncConfig, workspace: string, input:
     revisitIf: input.revisitIf ?? (action === "reaffirm" ? parent?.revisitIf : undefined),
   });
   if (action === "reaffirm" && !fields.evidence.length) throw new Error("Reaffirm with --evidence after checking the reason");
-  const record: Decision = {version:1, id:randomUUID().replace(/-/g,"").slice(0,24), date:now.toISOString(),
+  const kind = input.kind ?? (action === "reaffirm" ? parent?.basis?.kind : undefined) ?? "decision";
+  if (kind === "preference" && fields.origin !== "user") throw new Error("Only explicit user preferences are durable");
+  const method = text(input.verifiedBy ?? "explicit record","verified-by",80);
+  const basis = makeBasis(workspace,kind,fields.evidence,method,/^[0-9a-f]{40,64}$/.test(fields.revision) ? fields.revision : undefined);
+  const record: Decision = {basis,version:1, id:randomUUID().replace(/-/g,"").slice(0,24), date:now.toISOString(),
     parents:parents.map(d => d.id), ...fields};
   const manager = getHotSyncManager(config);
   const preview = { ...record, workspace, signedBy, profile:config.profileName,
@@ -183,7 +190,7 @@ export function applicableDecisions(all: Decision[], host: string) {
 }
 
 const brief = (s: string, n: number) => s.length > n ? s.slice(0,n-1)+"…" : s;
-export function decisionPointers(all: Decision[], host: string, prompt: string, paths: string[] = []): string[] {
+export function decisionPointers(all: Decision[], host: string, prompt: string, paths: string[] = [], directory?: string): string[] {
   return applicableDecisions(all,host).reverse().flatMap(({root,tips}) => {
     if (![root,...tips].some(d => scopeMatches(d.scope,prompt,paths))) return [];
     const latest = tips[0]!;
@@ -192,9 +199,11 @@ export function decisionPointers(all: Decision[], host: string, prompt: string, 
     const current = latest === root ? "active" : latest.action === "reaffirm" ? "reaffirmed" :
       latest.action === "exception" ? "exception for "+host : "supersedes earlier choice";
     const source = latest.evidence[0] || latest.revision;
-    return [[latest.date.slice(0,10), current, "("+latest.origin+")", brief(latest.choice,84),
+    const validity = checkBasis(latest.basis,directory,latest.choice);
+    const label = ["stale","live"].includes(validity.state) ? "historical, recheck" : current;
+    return [[latest.date.slice(0,10), label, "("+latest.origin+")", brief(latest.choice,84),
       "because "+brief(latest.because,110), latest.revisitIf && "Recheck if "+brief(latest.revisitIf,70),
       latest !== root && "Originally "+brief(root.choice,55)+" because "+brief(root.because,90),
-      source ? "Verify "+brief(source,55) : "Current evidence unknown", show].filter(Boolean).join(" · ")];
+      source && "Verify "+brief(source,55), brief(validity.note,130), show].filter(Boolean).join(" · ")];
   }).slice(0,2);
 }

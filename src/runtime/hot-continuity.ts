@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import { compactContinuitySummary } from "./summary-compaction";
+import { checkBasis, classifyFinding } from "./finding-basis";
 import { normalizeTaskEvidence, preferFileSources, renderTaskEvidence, taskEvidenceChars, type TaskEvidence } from "./task-evidence";
 import { describeWorkspaceDrift, fileExcerptState, type WorkspaceGitState } from "./workspace-state";
 import { IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
@@ -59,7 +60,7 @@ export type SelectedHotCheckpoint = HotContinuityCheckpoint & {
 export const hotCheckpointDigest = (entry: SelectedHotCheckpoint): string =>
   createHash("sha256").update(JSON.stringify([
     entry.workspaceId, entry.runtime, entry.origin ?? null, entry.goal, entry.summary, entry.occurredAt,
-    entry.evidence?.sources.map(source => source.sha256) ?? [], entry.earlierFindings?.map(f => [f.occurredAt, f.summary]) ?? [],
+    entry.evidence?.basis, entry.evidence?.sources.map(source => source.sha256) ?? [], entry.earlierFindings?.map(f => [f.occurredAt, f.summary]) ?? [],
   ])).digest("hex").slice(0, 16);
 
 const record = (value: unknown): Record<string, unknown> | null => {
@@ -143,7 +144,7 @@ export const updateHotCheckpoints = (
   }) : prior?.evidence ?? freshEvidence;
   // The newest capture's git state describes the tree this checkpoint now reflects.
   const workspace = freshEvidence?.workspace ?? prior?.evidence?.workspace;
-  const evidence = merged && workspace && merged.workspace !== workspace ? { ...merged, workspace } : merged;
+  const evidence = merged ? { ...merged, ...(workspace ? {workspace} : {}), ...(freshEvidence?.basis ? {basis:freshEvidence.basis} : {}) } : undefined;
   const entries = old.filter((entry) => !sameTurn(entry));
   entries.push(fitCheckpoint({ ...next, goal: next.goal.slice(0, HOT_REQUEST_LIMIT),
     ...(next.goalTruncated || next.goal.length > HOT_REQUEST_LIMIT ? { goalTruncated: true } : {}),
@@ -355,7 +356,10 @@ export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength
   // or budget cut cannot push them out; within an entry the newest state is last.
   for (const [index, entry] of entries.entries()) {
     const drift = here ? memoized(here, `drift:${JSON.stringify(entry.evidence?.workspace ?? null)}`, () => describeWorkspaceDrift(entry.evidence?.workspace, here.git, here.root)) : "";
-    const heading = `${entry.origin === "remember" ? "Explicitly saved memory" : "Hot memory findings"} (${entry.runtime}):\n${drift ? `${drift}\n` : ""}`;
+    const basis = entry.evidence?.basis;
+    const validity = basis || classifyFinding(entry.summary) ? checkBasis(basis,here?.root,entry.summary) : undefined;
+    const caution = validity && validity.state !== "unchanged" ? validity.note+"\n" : "";
+    const heading = `${entry.origin === "remember" ? "Explicitly saved memory" : "Hot memory findings"} (${entry.runtime}):\n${caution}${drift ? `${drift}\n` : ""}`;
     // Every selected task gets room; one large history must not silently erase
     // another selected amendment or task. Unused space flows to later entries.
     const available = Math.floor(remaining / (entries.length - index)) - heading.length - 1;
@@ -376,7 +380,7 @@ export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength
     const summary = entry.summary.length <= findingBudget ? entry.summary : compactContinuitySummary(entry.summary, findingBudget);
     const historyBudget = entry.earlierFindings?.length ? available - request.length - summary.length - latestLabel.length - (evidence ? evidence.length + 1 : 0) - 1 : 0;
     let history = "";
-    const historyHeader = `Earlier agent findings (superseded by the latest finding at ${entry.occurredAt || "a later time"} where they conflict; bounded excerpts):`;
+    const historyHeader = `Earlier agent findings (compare evidence with the update at ${entry.occurredAt || "a later time"} before resolving disagreements):`;
     if (historyBudget - historyHeader.length - 1 > 100) {
       // Oldest first, then the latest finding: the newest state is read last.
       // Budget goes to the most recent earlier finding first; the text then reads oldest to newest.

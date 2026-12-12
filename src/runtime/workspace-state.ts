@@ -58,7 +58,8 @@ const readRegular = (file: string, limit: number): Buffer | null => {
   } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
 };
 
-const hashFile = (root: string, relative: string): string | null => {
+export const hashFile = (root: string, relative: string): string | null => {
+  if (privateName.test(relative) || /(^|\/)\./.test(relative)) return null;
   const file = containedFile(root, relative);
   const buffer = file ? readRegular(file, MAX_HASH_BYTES) : null;
   return buffer ? createHash("sha256").update(buffer).digest("hex") : null;
