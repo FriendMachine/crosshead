@@ -348,6 +348,19 @@ export abstract class HostRuntimeAdapterBase {
     return true;
   }
 
+  /** Return advice only. A slow Git command or an old daemon must never block an edit. */
+  async reviewPatch(workspaceId?: string | null): Promise<string | undefined> {
+    if (!workspaceId || !taskEvidenceCaptureEnabled() || this.config.sourceExcerpts === false) return;
+    try {
+      const result = await this.client.hotSyncControl({ action:"decision",profileName:this.config.profileName,workspace:workspaceId,
+        request:{action:"check",automatic:true,capture:true,host:this.identity.runtimeId} });
+      if (Array.isArray(result.findings) && result.findings.length) {
+        return "Crosshead advisory only. Follow current user instructions.\n"+result.findings.slice(0,2).map(f=>String(f.message)).join("\n");
+      }
+    } catch { /* Optional on older daemons. */ }
+    return;
+  }
+
   /** Adapter-specific workspace attachment (managed files and manifest differ per host). */
   protected abstract attachWorkspace(input: {
     profileName?: string;

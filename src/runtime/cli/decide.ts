@@ -1,3 +1,4 @@
+import { taskEvidenceCaptureEnabled } from "../task-evidence";
 import { parseArgs } from "../adapter-utils";
 import { LocalRuntimeClient } from "../local-client";
 import { resolveCrossheadProfile } from "../runtime-env";
@@ -7,7 +8,7 @@ import { genericBinding } from "./remember";
 export const decideHelpLine = 'crosshead decide "<choice>" --because "<reason>" --scope "<topic,path,symbol>" [--rejected "<alternative>"] [--revisit-if "<condition>"] [--origin user|observation|proposal] [--evidence path,ref:issue-123] [--revision <ref>] [--approve]';
 const help = [
   decideHelpLine,
-  "crosshead decide list | show <id>",
+  "crosshead decide list | show <id> | check | dismiss <review-id>",
   'crosshead decide revisit <id> --reaffirm | --supersede "<choice>" | --exception "<choice>" --for-host <host>',
   "Revisits need --because and --origin. Include --evidence when reaffirming. Use --resolve <other-id,...> for concurrent changes.",
   "Preview by default. Only --approve with an explicit origin saves the record. References are shared with your signed project history.",
@@ -28,20 +29,23 @@ export function decideRequest(argv: string[]) {
   const [verb, id] = positionals;
   const revisit = verb === "revisit";
   const actions = ["reaffirm","supersede","exception"].filter(a => flags[a] !== undefined);
-  if (!verb || (verb === "show" || revisit ? positionals.length !== 2 : verb === "list" && positionals.length !== 1)
+  if (!verb || (verb === "show" || verb === "dismiss" || revisit ? positionals.length !== 2 : (verb === "list" || verb === "check") && positionals.length !== 1)
       || actions.length !== (revisit ? 1 : 0) || (!revisit && flags.resolve)) throw new Error(help);
-  const action = revisit ? actions[0] : verb === "list" || verb === "show" ? verb : "record";
+  const action = revisit ? actions[0] : ["list","show","check","dismiss"].includes(verb) ? verb : "record";
   const home = value("home"), host = value("host");
   const root = importWorkspaceRoot(value("workspace-root") ?? process.cwd());
   const profile = resolveCrossheadProfile(value("profile"));
   if (host !== undefined && host !== "codex" && host !== "claude-code") throw new Error("Use --host codex or claude-code");
   const binding = host ? scopedHandoffBinding(home, host, root, profile, undefined) : genericBinding(home, root, profile);
+  const review = action === "check" || action === "dismiss";
+  const capture = taskEvidenceCaptureEnabled() && binding?.sourceExcerpts !== false &&
+    (host || ["codex","claude-code"].every(h => scopedHandoffBinding(home,h as "codex"|"claude-code",root,profile,undefined)?.sourceExcerpts !== false));
   return {
     home: binding?.home ?? home,
     body: {action:"decision", profileName:binding?.profileName ?? profile, workspace:scopedWorkspaceId(binding?.root ?? root,undefined),
       request:{ action, id, parent:revisit?id:undefined, resolve:csv("resolve"), origin:value("origin"),
         choice:revisit ? value("supersede") ?? value("exception") : positionals.join(" "),
-        host:value("for-host"), because:value("because"), rejected:value("rejected"), revisitIf:value("revisit-if"),
+        host:review ? host : value("for-host"), capture:review && !!capture, because:value("because"), rejected:value("rejected"), revisitIf:value("revisit-if"),
         scope:csv("scope"), evidence:csv("evidence"), revision:value("revision"), approve:flags.approve === true } }
   };
 }
