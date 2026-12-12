@@ -1,7 +1,16 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { hashFile, sourceFilePath } from "./workspace-state";
 
 // The installed package and the daemon protocol have different release numbers.
-export const installedVersion: string = require("../../package.json").version;
+export const installedVersion = (() => {
+  // Upgrade and standalone adapter bundles can contain only the compiled tree.
+  try {
+    const pkg=JSON.parse(readFileSync(path.join(__dirname,"../../package.json"),"utf8"));
+    if (pkg.name === "@crosshead/runtime" && typeof pkg.version === "string" && /^\d+\.\d+\.\d+[a-zA-Z0-9+_.-]*$/.test(pkg.version)) return pkg.version as string;
+  } catch { /* Treat an unversioned bundle as unknown. */ }
+  return "unknown";
+})();
 const kinds = ["preference","decision","code","cli","failure","live"] as const;
 export type FindingKind = typeof kinds[number];
 export type FindingBasis = {
@@ -59,6 +68,7 @@ export function checkBasis(basis:FindingBasis|undefined, root:string|undefined, 
   if (kind === "live") return {state:"live",note:"Historical status only. Check the live result before relying on it."};
   if (kind === "cli") {
     const then = basis?.client;
+    if (current==="unknown") return {state:"unknown",note:"Crosshead CLI version unknown. Verify with this installation."};
     const changed = then !== current;
     const note = "Crosshead CLI "+(then ?? "version unknown")+" → "+current+". ";
     if (changed || (send.test(summary) && /missing|unavailable|does not exist|not (?:implemented|available)|no such|unknown/i.test(summary))) {
