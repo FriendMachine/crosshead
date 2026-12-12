@@ -19,6 +19,7 @@ import { HOT_SCOPE_ALL } from "../protocol/memory";
 import { HANDOFF_IMPORT_COMMAND, IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 import { hotCheckpointUseKey, readHotUse } from "./hot-use";
 import { captureHotFinding, type HotCheckpointLastUsed, HOT_TURN_IN_PROGRESS, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
+import { lessonControl } from "./project-lessons";
 import { classifyFinding, makeBasis } from "./finding-basis";
 import { decisionPointers, readDecisions } from "./decisions";
 import { sourceFilePath } from "./workspace-state";
@@ -267,6 +268,7 @@ export type RuntimeLifecycleEventResponse = {
   hostedMail?: boolean;
   /** The profile's service has agent deals on (see agentDealsAdvertised); hook text then names the deal commands. */
   agentDeals?: boolean;
+  lessonNotices?: string[];
   decisionNotices?: string[];
   mailNotices?: string[];
   mailNoticeToken?: string;
@@ -2340,6 +2342,11 @@ export class RuntimeLifecycleManager {
             const lines = decisionPointers(all,event.runtime,event.payload.goal,this.recentDecisionPaths.get(key),event.workspaceId.slice(5));
             if (lines.length) result.decisionNotices = lines;
           } catch { warnings.push("Could not verify the project's decision history"); }
+          try {
+            const {lines} = lessonControl({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},
+              event.workspaceId,{action:"pointers",prompt:event.payload.goal});
+            if (Array.isArray(lines) && lines.length) result.lessonNotices=lines;
+          } catch { warnings.push("Could not verify project lessons"); }
           this.recentDecisionPaths.delete(key);
         }
       }
