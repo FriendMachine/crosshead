@@ -2412,6 +2412,8 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const address = server.address();
 			const boundPort = typeof address === "object" && address ? address.port : null;
 			if (!boundPort || !ownership.alive()) throw new Error("Failed to bind owned daemon port");
+			await this.lifecycleManager.restoreLocalHotWrites();
+			if (!ownership.alive()) throw new Error("Daemon ownership was lost during startup");
 			saveDaemonState(this.paths, {
 				...daemonState, ownerId: ownership.ownerId, ownerProcess: ownership.ownerProcess,
 				controlToken: randomUUID(), status: "running", port: boundPort, pid: process.pid,

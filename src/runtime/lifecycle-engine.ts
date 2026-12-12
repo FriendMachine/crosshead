@@ -1606,6 +1606,30 @@ export class RuntimeLifecycleManager {
     this.maxQueueAttempts = deps.maxQueueAttempts ?? DEFAULT_MAX_QUEUE_ATTEMPTS;
   }
 
+  /** Finish local writes saved by an interrupted process before the first
+   * reader can see the daemon. Hosted work stays on the background path. */
+  async restoreLocalHotWrites(): Promise<void> {
+    await this.withLock(async () => {
+      const governor = this.deps.loadContinuityGovernorState();
+      if (governor.paused || !governor.memoryScope.includeHotMemory) return;
+      const state = this.loadQueueState();
+      const restored = new Set<string>();
+      for (const item of state.items) {
+        if (item.kind !== "hot_write") continue;
+        const profile = this.deps.loadProfile(item.profileName);
+        if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") continue;
+        try {
+          await this.processQueueItem(item);
+          restored.add(item.id);
+        } catch { /* Keep the durable entry for the regular retry worker. */ }
+      }
+      if (restored.size) {
+        state.items = state.items.filter(item => !restored.has(item.id));
+        this.saveQueueState(state);
+      }
+    });
+  }
+
   start(): void {
     if (this.timer) {
       return;
