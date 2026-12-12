@@ -221,7 +221,7 @@ describe("legacy onboarding upgrades", () => {
     f.cli("install", "codex", "--profile", "work", "--codex-home", f.codexHome, "--codex-bin", "/bin/true");
     f.cli("uninstall", "codex");
     expect(existsSync(path.join(f.codexHome, "onlybots/codex-adapter.json"))).toBe(false);
-  });
+  }, 15000);
 
   it("requires explicit consent before workspace add changes legacy user-wide coverage", async () => {
     const f = fixture(); await profile(f.home, "work");

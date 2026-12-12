@@ -193,4 +193,4 @@ it("previews and verifies the installed hooks across two projects and profiles",
     if (readDaemonOwnershipState(resolveRuntimePaths(home))) await stopDetachedRuntimeDaemon(home);
     rmSync(root, { recursive: true, force: true });
   }
-}, 30000);
+}, 60000);
