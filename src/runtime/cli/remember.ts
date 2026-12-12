@@ -132,7 +132,7 @@ const resolveHost = async (flag: string | undefined, homeFlag: string | undefine
  * A generic save follows the project's Claude Code or Codex binding when it has one, so the memory
  * lands in the profile and root those sessions read. Otherwise it uses the profile and directory given.
  */
-const genericBinding = (home: string | undefined, workspaceRoot: string, profileName: string | undefined) => {
+export const genericBinding = (home: string | undefined, workspaceRoot: string, profileName: string | undefined) => {
 	const bindings = CODING_HOSTS.map(host => scopedHandoffBinding(home, host, workspaceRoot, profileName, undefined)).filter(
 		(binding): binding is NonNullable<typeof binding> => binding !== null
 	);

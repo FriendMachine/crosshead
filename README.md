@@ -239,6 +239,7 @@ a fresh session after choosing either setting.
   changes. After a session's first prompt, a checkpoint that shares no words
   with the prompt is shown only as a one-line pointer with the command that
   reads it.
+- `crosshead decide` previews a signed project decision with its rationale, rejected alternative, scope and evidence. [Review and revisit decisions](docs/decisions.md) to preserve a reason across checkpoint turnover.
 - `crosshead remember "<fact>"` saves one explicit fact for the current project; new sessions in
   any host there that use the same runtime home and profile receive it, and `crosshead memory hot`
   shows it. Inside a Claude Code or Codex session that Crosshead manages, it saves through that

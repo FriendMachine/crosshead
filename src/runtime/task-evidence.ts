@@ -42,7 +42,10 @@ const digest = (v: string): string => createHash("sha256").update(v).digest("hex
 const sensitive = /(?:^|[\s/\\.'"_-])(?:env|secrets?|credentials?|id_rsa|id_ed25519|nsec|npmrc|pypirc)(?:$|[\s/\\.'"_-])|\.pem\b|\.key\b|\.tfvars\b/i;
 const privateHost = /(?:^|[\s/])\.(?:git|claude|codex|crosshead|onlybots|ssh|aws)(?:[\s/]|$)/;
 
-const credentialLikeContent = (value: string): boolean => [
+export const privateEvidencePath = (file: string): boolean =>
+  sensitive.test(file) || privateHost.test(file) || /(?:^|[\\/])\.(?:private|env|config)(?:[.\\/]|$)/i.test(file);
+
+export const credentialLikeContent = (value: string): boolean => [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
   /\b(?:nsec1|sk-(?:ant-)?)[A-Za-z0-9_-]{20,}/i,
   /\bAKIA[0-9A-Z]{16}\b/,

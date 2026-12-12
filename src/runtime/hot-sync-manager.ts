@@ -5,7 +5,8 @@ import path from "node:path";
 import { HotSyncReplica, hotSyncTenantDirectory, writeHotSyncState } from "./hot-sync-replica";
 import { HostedOnlyBotsClient, HostedOnlyBotsRequestError } from "./hosted-client";
 import { hotSyncName, HOT_SYNC_PROTOCOL_VERSION, HOT_SYNC_MAX_SCOPES, type HotSyncCheckpoint } from "../protocol/hot-sync";
-import { workspaceHotScope } from "./workspace-hot-memory";
+import { isLocalOnlyRuntimeProfile } from "./local-hot-memory";
+import { DECISION_RUNTIME, isDecisionScope, workspaceHotScope } from "./workspace-hot-memory";
 import { hotSyncConflictIds, hotSyncSupersededIds } from "./hot-sync-signing";
 import { normalizeTaskEvidence } from "./task-evidence";
 /** Clients up to 0.5.4 saved each turn twice (turn end, then session end), as
@@ -24,7 +25,7 @@ const latestPerTurn = (checkpoints: HotSyncCheckpoint[]): HotSyncCheckpoint[] =>
 	return checkpoints.filter(c => { const k = key(c); return !k || latest.get(k) === c; });
 };
 export const hotSyncEnabled = () => process.env.CROSSHEAD_HOT_SYNC_ENABLED === undefined || process.env.CROSSHEAD_HOT_SYNC_ENABLED === "true";
-type Config = {
+export type HotSyncConfig = {
 	stateDir: string;
 	origin: string;
 	npub: string;
@@ -72,7 +73,7 @@ export class HotSyncManager {
 	private nextLegacyCheck = 0;
 	private workspaceGeneration = 0;
 	private active = new Set<string>();
-	constructor(private readonly config: Config, client?: HostedOnlyBotsClient) {
+	constructor(private readonly config: HotSyncConfig, client?: HostedOnlyBotsClient) {
 		this.namespace = createHmac("sha256", config.nsec).update(`crosshead-profile-v1\n${config.profileName.normalize("NFC")}`).digest("hex");
 		this.client = client ?? new HostedOnlyBotsClient({ apiBase: config.origin, npub: config.npub, nsec: config.nsec });
 		const directory = hotSyncTenantDirectory(config.stateDir, config.origin, config.npub);
@@ -150,8 +151,23 @@ export class HotSyncManager {
 		return candidates.filter(c => !kept.has(c.id)).map(c => c.id);
 	}
 	readWorkspace(runtime: string, raw: string): Record<string, unknown> { this.activate(runtime, raw); return this.read(workspaceHotScope(runtime, this.workspace(raw))!); }
+	/** Read only the verified partition belonging to this profile and workspace. */
+	decisionHistory(raw: string): HotSyncCheckpoint[] {
+		if (![...this.replicas.keys()].some(isDecisionScope)) return [];
+		const workspace = this.workspace(raw);
+		const scope = workspaceHotScope(DECISION_RUNTIME, workspace)!;
+		const replica = this.replicas.get(scope);
+		if (!replica) return [];
+		this.active.add(scope);
+		const { document } = replica.inspect().local;
+		if (document.checkpoints.some(c => c.workspaceId !== workspace || c.runtime !== DECISION_RUNTIME || c.conflictOf)
+			|| hotSyncConflictIds(document).size || hotSyncSupersededIds(document).size)
+			throw new Error("Invalid or conflicting decision partition. Inspect the signed hot-sync scope.");
+		return document.checkpoints;
+	}
 	read(scope = "all", inspect = false): Record<string, unknown> {
 		const entries = (scope === "all" ? [...this.replicas.entries()] : [[scope, this.replica(scope)] as const]).flatMap(([name, replica]) => {
+			if (isDecisionScope(name) && !inspect) return [];
 			const r = replica.inspect();
 			if(r.local.document.checkpoints.some(c=>workspaceHotScope(c.runtime,c.workspaceId)!==name))throw new Error("Hot-sync checkpoint belongs to another workspace scope");
 			const superseded = hotSyncSupersededIds(r.local.document);
@@ -162,7 +178,7 @@ export class HotSyncManager {
 			// Unmapped remote projects are inspectable but cannot cross into another workspace.
 			return (aliases.length ? aliases : [portable ?? "unmapped"]).map(workspaceId => ({ scope: name, content: JSON.stringify({ workspaceId, continuityCheckpoints: candidates.map(c => ({ ...c, workspaceId })) }), integrity: "verified", sync: { pending: r.dirty, pendingCount: r.pendingCount, lastSuccessfulSyncAt: r.lastSyncedAt, error: r.error, discardedByReset: r.discardedByReset, conflicts: r.local.document.checkpoints.filter(c => c.conflictOf || hotSyncConflictIds(r.local.document).has(c.id)).length } }));
 		});
-		return scope === "all" ? { scope, scopes: entries } : entries[0]!;
+		return scope === "all" ? { scope, scopes: entries } : entries[0] ?? { scope, content: "" };
 	}
 	capture(_scope: string, checkpoint: Omit<HotSyncCheckpoint, "deviceId">): void {
 		const workspaceId = this.workspace(checkpoint.workspaceId);
@@ -219,12 +235,13 @@ export class HotSyncManager {
 		return { enabled: true, initialSyncPending: !this.metadata.lastDiscoveryAt, lastSuccessfulDiscoveryAt: this.metadata.lastDiscoveryAt ?? null, pendingCount: scopes.reduce((n, s) => n + s.pending, 0), pendingScopes: scopes.filter(s => s.pending || s.pendingReset).length, state: this.legacyQueueError || this.metadata.error || this.metadata.mixedVersion || scopes.some(s=>s.conflicts>0 || s.error || s.discardedByReset>0) ? "needs_attention" : scopes.some(s => s.pending || s.pendingReset) || !this.metadata.lastDiscoveryAt ? "saved_locally" : "synced", error: this.legacyQueueError ?? this.metadata.error, mixedVersion: this.metadata.mixedVersion, legacyRecoverySnapshots: this.metadata.recoverySnapshots ?? [], namespace: this.namespace, scopes };
 	}
 	tick(): void {
-		if (this.stopped || this.inflight || Date.now() < this.nextSync)
+		if (isLocalOnlyRuntimeProfile({ apiBase: this.config.origin }) || this.stopped || this.inflight || Date.now() < this.nextSync)
 			return;
 		this.inflight = this.flush(false).catch(() => { }).finally(() => { this.inflight = null; });
 	}
 	async stop(): Promise<void> { this.stopped = true; await this.inflight; }
 	async flush(forceDiscovery = true): Promise<void> {
+		if (isLocalOnlyRuntimeProfile({ apiBase: this.config.origin })) return;
 		try {
 			if (forceDiscovery || Date.now() >= this.nextCapabilities) {
 			const capabilities = await this.client.hotSyncCapabilities();
@@ -359,7 +376,7 @@ export class HotSyncManager {
 	}
 }
 const managers = new Map<string, HotSyncManager>();
-export function getHotSyncManager(config: Config): HotSyncManager {
+export function getHotSyncManager(config: HotSyncConfig): HotSyncManager {
 	config = { ...config, origin: new URL(config.origin).toString().replace(/\/+$/, "") };
 	const key = JSON.stringify([config.stateDir, config.origin, config.npub, config.profileName]);
 	let manager = managers.get(key);

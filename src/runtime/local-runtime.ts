@@ -8,6 +8,7 @@ import {
 } from "./archive-recall";
 import { startTokenUsageSync } from "./token-usage-sync";
 import { parsePrivateMemoryErasureChallenge, signPrivateMemoryErasureChallenge } from "./erasure-proof";
+import { decisionControl } from "./decisions";
 import { getHotSyncManager, hotSyncEnabled, stopHotSyncManagers } from "./hot-sync-manager";
 import { shellQuote, writeManagedFile } from "./adapter-utils";
 import { renderAgentMarkText } from "../protocol/agent-mark";
@@ -3563,6 +3564,17 @@ export class OnlyBotsLocalRuntimeDaemon {
 
 	async hotSyncControl(body: Record<string, unknown>): Promise<Record<string, unknown>> {
 		if (!this.ownsRuntimeHome()) throw new Error("Start the daemon before changing hot sync");
+		if (body.action === "decision") {
+			const { profileName,secret } = await this.withProfileBody(body);
+			const profile = loadProfile(this.paths,profileName)!;
+			const {governorState} = loadEffectiveContinuityGovernorState(this.paths);
+			if (profile.memoryMode === "off" || governorState.paused || !governorState.memoryScope.includeHotMemory)
+				throw new Error("Decision memory is disabled for this profile");
+			if (typeof body.workspace !== "string" || !body.request || typeof body.request !== "object" || Array.isArray(body.request))
+				throw new Error("Expected a decision request and project");
+			return decisionControl({stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},
+				body.workspace, body.request as Record<string,unknown>);
+		}
 		if (!hotSyncEnabled()) throw new Error("Local hot sync is not enabled on this daemon");
 		const {profileName, secret} = await this.withProfileBody(body);
 		const profile = loadProfile(this.paths, profileName)!;

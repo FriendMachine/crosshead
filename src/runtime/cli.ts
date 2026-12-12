@@ -21,6 +21,7 @@ import { handoffFromCli } from "./cli/handoff";
 import { dealFromCli, dealHelpLines } from "./cli/deal";
 import { verifyFromCli } from "./cli/verify";
 import { profileFromCli, profileHelpLines } from "./cli/profile";
+import { decideFromCli, decideHelpLine } from "./cli/decide";
 import { rememberFromCli, rememberHelpLine } from "./cli/remember";
 import { memoryFromCli, workspaceFromCli } from "./cli/memory";
 import { messagesFromCli } from "./cli/messages";
@@ -241,6 +242,9 @@ export const runOnlyBotsCtlCli = async (
 		case "handoff":
 			output = await handoffFromCli(rest);
 			break;
+		case "decide":
+			output = await decideFromCli(rest);
+			break;
 		case "remember":
 			output = await rememberFromCli(rest);
 			break;
@@ -379,6 +383,7 @@ export const runOnlyBotsCtlCli = async (
 				"crosshead usage sync <on|off|status|now> [--profile <name> | --all-profiles]",
 				"crosshead usage --all-profiles [--home <path>] [--json]",
 				rememberHelpLine,
+				decideHelpLine,
 				"crosshead memory sync [--home <path>] [--profile <name>]",
 				"crosshead memory hot reset --scope <scope> [--home <path>] [--profile <name>]",
 				"crosshead memory hot [--inspect] [--home <path>] [--profile <name>] [--json|--debug]",

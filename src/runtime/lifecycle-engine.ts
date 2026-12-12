@@ -19,6 +19,8 @@ import { HOT_SCOPE_ALL } from "../protocol/memory";
 import { HANDOFF_IMPORT_COMMAND, IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 import { hotCheckpointUseKey, readHotUse } from "./hot-use";
 import { captureHotFinding, type HotCheckpointLastUsed, HOT_TURN_IN_PROGRESS, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
+import { decisionPointers, readDecisions } from "./decisions";
+import { sourceFilePath } from "./workspace-state";
 import { normalizeTaskEvidence } from "./task-evidence";
 import {
   buildHotContextActionCue,
@@ -264,6 +266,7 @@ export type RuntimeLifecycleEventResponse = {
   hostedMail?: boolean;
   /** The profile's service has agent deals on (see agentDealsAdvertised); hook text then names the deal commands. */
   agentDeals?: boolean;
+  decisionNotices?: string[];
   mailNotices?: string[];
   mailNoticeToken?: string;
   mailNoticeSources?: Record<string, string>;
@@ -1568,6 +1571,7 @@ const shouldQueueColdBatch = (
 };
 
 export class RuntimeLifecycleManager {
+  private readonly recentDecisionPaths = new Map<string, string[]>();
   private readonly now: () => Date;
   private readonly hotWriteDebounceMs: number;
   private readonly coldBatchWindowMs: number;
@@ -2310,7 +2314,29 @@ export class RuntimeLifecycleManager {
         warnings.push("Local runtime queue is under backpressure");
       }
 
-      return this.buildResponse(event, profile.memoryMode, processedState, inbox, dreamReview, obligations, contextPack, actions, warnings);
+      const result = this.buildResponse(event, profile.memoryMode, processedState, inbox, dreamReview, obligations, contextPack, actions, warnings);
+      if (event.workspaceId?.startsWith("repo:") && !continuity.paused && (localOnlyProfile || hotSyncEnabled()) &&
+          (profile.memoryMode === "assist" || profile.memoryMode === "auto") &&
+          mergeAllowedScopeWithGovernor(event.payload.allowedScope,continuity.memoryScope).includeHotMemory) {
+        // Separate from the hosted pack. Neither caller-supplied snapshots nor
+        // remote context text may contribute a decision.
+        const key = JSON.stringify([profileName,profile.npub,event.workspaceId,event.runtime,event.sessionId]);
+        const files = normalizeTaskEvidence(event.payload.taskEvidence)?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
+        if (files.length && event.sessionId) {
+          this.recentDecisionPaths.set(key,[...new Set([...files,...(this.recentDecisionPaths.get(key) ?? [])])].slice(0,8));
+          if (this.recentDecisionPaths.size > 100) this.recentDecisionPaths.delete(this.recentDecisionPaths.keys().next().value!);
+        }
+        if (event.type === "session.ended") this.recentDecisionPaths.delete(key);
+        if (event.type === "turn.started" && typeof event.payload.goal === "string" && event.payload.goal.trim()) {
+          try {
+            const all = readDecisions({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},event.workspaceId);
+            const lines = decisionPointers(all,event.runtime,event.payload.goal,this.recentDecisionPaths.get(key));
+            if (lines.length) result.decisionNotices = lines;
+          } catch { warnings.push("Could not verify the project's decision history"); }
+          this.recentDecisionPaths.delete(key);
+        }
+      }
+      return result;
     });
 		// Only the opted-in turn waits for hosted recall. Hot capture and other turns keep the local path.
 		if (hotSyncEnabled() && response.contextPack && response.event.type === "turn.started" &&

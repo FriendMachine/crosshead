@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { writeJsonFile } from "./runtime-persistence";
+import { isDecisionScope } from "./workspace-hot-memory";
 import { canonicalHotSync, hotSyncConflictIds, hotSyncSupersededIds, mergeHotSync, signHotSync, verifyHotSync } from "./hot-sync-signing";
 import { HOT_SYNC_VERSION, hotSyncCounter, hotSyncName, type HotSyncCheckpoint, type HotSyncDocument, type HotSyncEnvelope, type HotSyncSnapshot } from "../protocol/hot-sync";
 export interface HotSyncTransport {
@@ -40,6 +41,13 @@ export type HotSyncInspection = RecordState & {
 };
 /** Retention only affects the view and acknowledged base; pending records stay durable. */
 export function retainHotSync(document: HotSyncDocument, requiredIds: Set<string> = new Set()): HotSyncDocument {
+	if (isDecisionScope(document.scope)) {
+		// Never prune a parent or an incompatible revision. Overflow requires
+		// explicit handling, including when two devices fill the same partition.
+		if (document.checkpoints.length > 64 || Buffer.byteLength(canonicalHotSync(document)) > 96 * 1024)
+			throw new Error("Decision history is full. Export and reset this scope before adding more.");
+		return document;
+	}
 	const conflictIds = hotSyncConflictIds(document), supersededIds = hotSyncSupersededIds(document);
 	const required = (c: HotSyncCheckpoint) => requiredIds.has(c.conflictOf ?? c.id);
 	const size = (c: HotSyncCheckpoint) => c.goal.length + c.summary.length + JSON.stringify(c.evidence ?? "").length;
@@ -162,7 +170,8 @@ export class HotSyncReplica {
 			throw new Error("Checkpoint exceeds the hot-memory budget");
 		const envelope = signHotSync({ ...this.empty(), epoch: r.base.document.epoch, seen: { [checkpoint.deviceId]: sequence }, checkpoints: [record] }, this.config.nsec);
 		// Verify the eventual single-record view fits too, before acknowledging capture.
-		signHotSync(retainHotSync(appendCheckpoint(r.base.document, record)), this.config.nsec);
+		const current = isDecisionScope(this.config.scope) ? this.inspect().local.document : r.base.document;
+		signHotSync(retainHotSync(appendCheckpoint(current, record)), this.config.nsec);
 		this.save({ ...r, pending: [...r.pending, envelope] });
 	}
 	resetLocally(): void {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { decideFromCli } from "../../src/runtime/cli/decide";
 import { rememberFromCli } from "../../src/runtime/cli/remember";
 import { memoryFromCli } from "../../src/runtime/cli/memory";
 import { stopHotSyncManagers } from "../../src/runtime/hot-sync-manager";
@@ -56,6 +57,29 @@ const eventually = async (read: () => Promise<string>, expected: string): Promis
 	}
 	return value;
 };
+
+it("previews, saves and revisits a project decision through the local daemon", async () => {
+	clearHostEnv();
+	const { home, project, client } = await genericAgent("http://127.0.0.1:0");
+	const run = async (...args: string[]) => JSON.parse(await decideFromCli([...args,"--home",home,"--workspace-root",project]));
+	const flags = ["Keep polling","--scope","sync latency,src/vendor.ts","--rejected","webhook",
+		"--because","Delivery dropped events","--revisit-if","Replay works","--origin","user","--evidence","ref:issue-42"];
+	expect(await run(...flags)).toMatchObject({saved:false,scope:["sync latency","src/vendor.ts"],evidence:["ref:issue-42"]});
+	expect((await run("list")).decisions).toEqual([]);
+	const saved = await run(...flags,"--approve");
+	expect(saved).toMatchObject({saved:true,origin:"user",workspace:"repo:"+project});
+	const request = {workspaceId:"repo:"+project,sessionId:"fresh",payload:{goal:"reduce sync latency"}};
+	for (const runtime of ["codex","claude-code"]) {
+		const out = await client.emitEvent({...request,runtime,type:"turn.started"});
+		expect(out.decisionNotices?.[0]).toContain("Delivery dropped events");
+		expect(JSON.stringify(out.contextPack)).not.toContain("Delivery dropped events");
+		const silent = await client.emitEvent({...request,runtime,type:"turn.started",payload:{goal:"reduce sync latency",allowedScope:{includeHotMemory:false}}});
+		expect(silent.decisionNotices).toBeUndefined();
+	}
+	const newer = await run("revisit",saved.id,"--reaffirm","--origin","observation","--evidence","ref:issue-55","--because","Replay still fails","--approve");
+	expect((await run("show",saved.id)).history).toMatchObject([{id:newer.id,status:"reaffirmed"},{id:saved.id,status:"superseded"}]);
+	await expect(run(...flags,"--approve=false")).rejects.toThrow(/approve/);
+});
 
 const fact = "Parcel batches hold at most 37 items; split larger orders before submitting.";
 
