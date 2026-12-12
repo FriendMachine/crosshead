@@ -1,5 +1,10 @@
 import { createHash } from "crypto";
 
+// A separate signed partition keeps reasoning history out of normal checkpoint
+// retention and excerpt selection, including on hosts that predate decisions.
+export const DECISION_RUNTIME = "decision-v1";
+export const isDecisionScope = (scope: string): boolean => /^ws-decision-v1-[a-f0-9]{32}$/.test(scope);
+
 /** Existing hot-memory scopes support workspace partitions without a new API.
  * The readable runtime alias remains available to older/operator clients. */
 export const workspaceHotScope = (runtime: string | undefined, workspaceId: string | null | undefined): string | undefined => {

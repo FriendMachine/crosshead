@@ -53,8 +53,9 @@ installer-written hooks keep working without duplicates.
 
 The launcher is POSIX `sh`. Windows is not supported.
 
-The setup skill asks where Crosshead should run, which profile to use and
-whether to include source excerpts. It previews the selected configuration:
+The setup skill asks where Crosshead should run and which profile to use.
+New bindings include source excerpts by default. Use `--source-excerpts off`
+to opt out. Setup previews the saved choice for each host before applying it.
 
 ```sh
 crosshead quickstart --scope project --adapter claude-code --workspace-root . --profile work --dry-run --json

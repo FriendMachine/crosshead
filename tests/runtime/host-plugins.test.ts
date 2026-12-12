@@ -113,6 +113,7 @@ describe("host plugin files", () => {
 		"1.0.1": "1fcdad297292b4ac92cf109a9b29da8f26928710099f028e53c12ae9c45ab5e6",
 		"1.1.0": "afca3f9cf117ed90071a265abd0fa6ebe4d0cb22d1b0e344d20ce70af16d3a9b",
 		"1.2.0": "0fa7de4ce73cb71b04d44a57ceef7707864973ffae5b3dba4dffafd22d5e348d",
+		"1.3.0": "ccfd1caad7d2196193009b4aeb948742d945ffd01433cca21a85ef812e0a1972",
 	};
 	it("generated plugin content is pinned to CROSSHEAD_HOST_PLUGIN_VERSION", () => {
 		const files = renderHostPluginFiles(spec) as Record<string, string>;
@@ -176,7 +177,7 @@ describe("legacy hook rendering", () => {
 				PreCompact: [{ matcher: "manual|auto", hooks: [{ type: "command", command: command("PreCompact") }] }],
 				PostCompact: [{ matcher: "manual|auto", hooks: [{ type: "command", command: command("PostCompact") }] }],
 				UserPromptSubmit: [{ hooks: [{ type: "command", command: command("UserPromptSubmit") }] }],
-				PostToolUse: [{ matcher: "Bash|Read|shell|exec_command|shell_command|read_file", hooks: [{ type: "command", command: command("PostToolUse") }] }],
+				PostToolUse: [{ matcher: "Bash|Read|shell|exec_command|shell_command|read_file|Edit|MultiEdit|Write|apply_patch", hooks: [{ type: "command", command: command("PostToolUse") }] }],
 				PostToolUseFailure: [{ matcher: "Bash|Read", hooks: [{ type: "command", command: command("PostToolUseFailure") }] }],
 				Stop: [{ hooks: [{ type: "command", command: command("Stop") }] }],
 			},
@@ -194,7 +195,7 @@ describe("legacy hook rendering", () => {
 				PreCompact: [{ matcher: "manual|auto", hooks: [{ type: "command", command: command("PreCompact"), statusMessage: "Crosshead pre-compact checkpoint", timeout: 30 }] }],
 				PostCompact: [{ matcher: "manual|auto", hooks: [{ type: "command", command: command("PostCompact"), statusMessage: "Crosshead post-compact sync", timeout: 30 }] }],
 				UserPromptSubmit: [{ hooks: [{ type: "command", command: command("UserPromptSubmit"), statusMessage: "Crosshead context", timeout: 45 }] }],
-				PostToolUse: [{ matcher: "Bash|Read|shell|exec_command|shell_command|read_file", hooks: [{ type: "command", command: command("PostToolUse"), statusMessage: "Crosshead checkpoint", timeout: 15 }] }],
+				PostToolUse: [{ matcher: "Bash|Read|shell|exec_command|shell_command|read_file|Edit|MultiEdit|Write|apply_patch", hooks: [{ type: "command", command: command("PostToolUse"), statusMessage: "Crosshead checkpoint", timeout: 15 }] }],
 				Stop: [{ hooks: [{ type: "command", command: command("Stop"), statusMessage: "Crosshead memory sync", timeout: 30 }] }],
 			},
 		});

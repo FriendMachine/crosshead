@@ -5,7 +5,8 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
-import { HotSyncManager, canonicalGitRemote, stopHotSyncManagers } from "../../src/runtime/hot-sync-manager";
+import { decisionControl, decisionPointers, readDecisions } from "../../src/runtime/decisions";
+import { getHotSyncManager, HotSyncManager, canonicalGitRemote, stopHotSyncManagers } from "../../src/runtime/hot-sync-manager";
 import { HotSyncReplica, HOT_SYNC_LOCAL_BYTES, hotSyncTenantDirectory } from "../../src/runtime/hot-sync-replica";
 import { HostedOnlyBotsClient, HostedOnlyBotsRequestError } from "../../src/runtime/hosted-client";
 import { HOT_SYNC_VERSION, type HotSyncCheckpoint, type HotSyncEnvelope, type HotSyncSnapshot } from "../../src/protocol/hot-sync";
@@ -55,6 +56,33 @@ const entries = (m: HotSyncManager, inspect = false) => (m.read("all", inspect).
 	content: string;
 }>).flatMap(e => JSON.parse(e.content).continuityCheckpoints as HotSyncCheckpoint[]);
 describe("local-first hot-memory acceptance", () => {
+	it("syncs decisions across homes, keeps concurrent branches and requires explicit reconciliation", async () => {
+		vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED","true");
+		const cloud = new Cloud(), id = identity(), client = cloud.client(id.npub);
+		for (const method of ["hotSyncCapabilities","listHotSync","readHotMemory","readHotSync","writeHotSync"] as const)
+			vi.spyOn(HostedOnlyBotsClient.prototype,method).mockImplementation(client[method] as any);
+		const a = {origin:"https://crosshead.sh", ...id, profileName:"default",stateDir:home()};
+		const b = {...a,stateDir:home()};
+		const ma = getHotSyncManager(a), mb = getHotSyncManager(b);
+		ma.link("/first","test"); mb.link("/second","test");
+		const options = {approve:true,origin:"user",scope:["sync"],because:"The vendor drops events"};
+		const root = decisionControl(a,"repo:/first",{...options,choice:"Keep polling"});
+		await ma.flush(); await mb.flush();
+		expect(readDecisions(b,"repo:/second").map(d=>d.id)).toEqual([root.id]);
+		expect(JSON.stringify(mb.read())).not.toContain("Keep polling");
+		const input = {...options,action:"supersede",parent:root.id};
+		const left = decisionControl(a,"repo:/first",{...input,choice:"Use webhooks"});
+		const right = decisionControl(b,"repo:/second",{...input,choice:"Use streams"});
+		await ma.flush(); await mb.flush(); await ma.flush();
+		const pointers = () => decisionPointers(readDecisions(b,"repo:/second"),"codex","sync");
+		expect(pointers()[0]).toMatch(/Disputed/);
+		expect(() => decisionControl(a,"repo:/first",{...input,parent:left.id,choice:"Other"})).toThrow(/competing/);
+		decisionControl(a,"repo:/first",{...input,parent:left.id,resolve:[right.id],choice:"Use the queue"});
+		await ma.flush(); await mb.flush();
+		expect(pointers()[0]).toContain("Use the queue");
+		expect(readDecisions(b,"repo:/first")).toEqual([]);
+		expect(readDecisions({...b,profileName:"personal"},"repo:/second")).toEqual([]);
+	});
 	it("bounds background capability, scope-discovery and legacy-read traffic during repeated captures", async () => {
 		const cloud = new Cloud(), id = identity(), client = cloud.client(id.npub);
 		const capabilities = vi.spyOn(client, "hotSyncCapabilities"), discovery = vi.spyOn(client, "listHotSync"), legacy = vi.spyOn(client, "readHotMemory");

@@ -118,8 +118,10 @@ profiles or changing hooks. Existing
 user-wide Crosshead hook commands for this runtime are listed in the preview
 when setup replaces them. The runtime skips old Crosshead plugin and hook
 registrations after scoped setup. Review and restart host sessions after a
-scope change. Source excerpts are off for new bindings unless you choose
-`--source-excerpts on`. Checkpoints can still contain prompts and summaries.
+scope change. New Codex and Claude Code bindings capture source excerpts by
+default. Use `--source-excerpts off` to opt out. Repeating setup keeps each
+existing binding's choice unless you explicitly change it. Checkpoints can
+still contain prompts and summaries.
 
 Other hosts use `crosshead quickstart --adapter pi|omp|hermes|opencode|agy`.
 An autonomous agent without a coding host uses `--adapter none` and the plain
@@ -201,10 +203,10 @@ a fresh session after choosing either setting.
   service. Promotion to warm memory and archiving to cold memory follow your
   memory mode (`crosshead memory mode`).
 - Hot-memory documents are signed by the local identity before upload and are
-  ignored on read if the signature, identity, or scope does not verify. Bounded
-  source-file capture follows each scoped binding's source excerpt choice. Legacy
-  installs capture excerpts by default and accept
-  `CROSSHEAD_CAPTURE_SOURCE_EVIDENCE=0` to opt out.
+  ignored on read if the signature, identity, or scope does not verify.
+  `CROSSHEAD_CAPTURE_SOURCE_EVIDENCE=0` disables excerpt capture even when
+  the saved setting is on. During setup it also defaults new bindings to off.
+  To check saved preferences, run `crosshead workspace check --json`.
 - Paid recall (warm and cold memory) is selected and assembled by the hosted
   service. This client sends the turn's goal and workspace scope, but no hosted
   response field is injected into an agent prompt. Only locally signature-
@@ -239,6 +241,7 @@ a fresh session after choosing either setting.
   changes. After a session's first prompt, a checkpoint that shares no words
   with the prompt is shown only as a one-line pointer with the command that
   reads it.
+- `crosshead decide` previews a signed project decision with its rationale, rejected alternative, scope and evidence. [Review and revisit decisions](docs/decisions.md) to preserve a reason across checkpoint turnover.
 - `crosshead remember "<fact>"` saves one explicit fact for the current project; new sessions in
   any host there that use the same runtime home and profile receive it, and `crosshead memory hot`
   shows it. Inside a Claude Code or Codex session that Crosshead manages, it saves through that

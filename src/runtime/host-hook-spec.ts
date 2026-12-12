@@ -38,7 +38,7 @@ export const HOST_HOOK_EVENTS: readonly HostHookEventSpec[] = [
 	// Checkpoints what a file read or shell command showed as soon as it finishes,
 	// so a session killed mid-turn still leaves it. A no-op unless source evidence
 	// capture is enabled; the matcher keeps it off every other tool.
-	{ event: "PostToolUse", matcher: "Bash|Read|shell|exec_command|shell_command|read_file", codexStatusMessage: "Crosshead checkpoint", codexTimeout: 15 },
+	{ event: "PostToolUse", matcher: "Bash|Read|shell|exec_command|shell_command|read_file|Edit|MultiEdit|Write|apply_patch", codexStatusMessage: "Crosshead checkpoint", codexTimeout: 15 },
 	// Claude Code reports a failed call separately. A batch like `cat a b missing`
 	// fails as a whole yet still printed the files that exist.
 	{ event: "PostToolUseFailure", matcher: "Bash|Read", codexStatusMessage: "Crosshead checkpoint", hosts: ["claude-code"] },
@@ -49,7 +49,7 @@ export const HOST_HOOK_EVENTS: readonly HostHookEventSpec[] = [
 export const CROSSHEAD_PLUGIN_NAME = "crosshead";
 export const CROSSHEAD_MARKETPLACE_NAME = "crosshead";
 /** Bump when any generated plugin file changes; hosts pin installed plugins by version. */
-export const CROSSHEAD_HOST_PLUGIN_VERSION = "1.2.0";
+export const CROSSHEAD_HOST_PLUGIN_VERSION = "1.3.0";
 
 /** Path, relative to the plugin root, of the launcher the plugin hooks run. */
 export const PLUGIN_HOOK_LAUNCHER = "scripts/crosshead-hook";

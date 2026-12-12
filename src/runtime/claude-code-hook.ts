@@ -512,6 +512,10 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       toolResponse: record.tool_response ?? record.toolResponse ?? record.tool_output ?? record.toolOutput ?? record.error,
       failed: isToolFailure,
     });
+    if (!isToolFailure && /^(?:Bash|shell|shell_command|exec_command|Write|Edit|MultiEdit|apply_patch)$/.test(toolName)) {
+      const warning = await adapter.reviewPatch(turnState.workspaceId);
+      if (warning) process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:warning}}));
+    }
     return;
   }
 

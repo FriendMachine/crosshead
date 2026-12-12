@@ -8,6 +8,9 @@ import {
 } from "./archive-recall";
 import { startTokenUsageSync } from "./token-usage-sync";
 import { parsePrivateMemoryErasureChallenge, signPrivateMemoryErasureChallenge } from "./erasure-proof";
+import { lessonControl } from "./project-lessons";
+import { reviewDecisions } from "./decision-review";
+import { decisionControl } from "./decisions";
 import { getHotSyncManager, hotSyncEnabled, stopHotSyncManagers } from "./hot-sync-manager";
 import { shellQuote, writeManagedFile } from "./adapter-utils";
 import { renderAgentMarkText } from "../protocol/agent-mark";
@@ -2409,6 +2412,8 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const address = server.address();
 			const boundPort = typeof address === "object" && address ? address.port : null;
 			if (!boundPort || !ownership.alive()) throw new Error("Failed to bind owned daemon port");
+			await this.lifecycleManager.restoreLocalHotWrites();
+			if (!ownership.alive()) throw new Error("Daemon ownership was lost during startup");
 			saveDaemonState(this.paths, {
 				...daemonState, ownerId: ownership.ownerId, ownerProcess: ownership.ownerProcess,
 				controlToken: randomUUID(), status: "running", port: boundPort, pid: process.pid,
@@ -3563,6 +3568,23 @@ export class OnlyBotsLocalRuntimeDaemon {
 
 	async hotSyncControl(body: Record<string, unknown>): Promise<Record<string, unknown>> {
 		if (!this.ownsRuntimeHome()) throw new Error("Start the daemon before changing hot sync");
+		if (body.action === "decision" || body.action === "lesson") {
+			const { profileName,secret } = await this.withProfileBody(body);
+			const profile = loadProfile(this.paths,profileName)!;
+			const {governorState} = loadEffectiveContinuityGovernorState(this.paths);
+			if (profile.memoryMode === "off" || governorState.paused || !governorState.memoryScope.includeHotMemory)
+				throw new Error("Decision memory is disabled for this profile");
+			if (typeof body.workspace !== "string" || !body.request || typeof body.request !== "object" || Array.isArray(body.request))
+				throw new Error("Expected a decision request and project");
+			const config = {stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName};
+			const request = body.request as Record<string,unknown>;
+			if (body.action === "lesson") return lessonControl(config,body.workspace,request);
+			if (request.action === "check" || request.action === "dismiss") {
+				if (profile.memoryMode === "manual") return {skipped:"manual mode",findings:[]};
+				return reviewDecisions(config,body.workspace,request);
+			}
+			return decisionControl(config,body.workspace,request);
+		}
 		if (!hotSyncEnabled()) throw new Error("Local hot sync is not enabled on this daemon");
 		const {profileName, secret} = await this.withProfileBody(body);
 		const profile = loadProfile(this.paths, profileName)!;

@@ -19,6 +19,10 @@ import { HOT_SCOPE_ALL } from "../protocol/memory";
 import { HANDOFF_IMPORT_COMMAND, IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 import { hotCheckpointUseKey, readHotUse } from "./hot-use";
 import { captureHotFinding, type HotCheckpointLastUsed, HOT_TURN_IN_PROGRESS, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
+import { lessonControl } from "./project-lessons";
+import { classifyFinding, makeBasis } from "./finding-basis";
+import { decisionPointers, readDecisions } from "./decisions";
+import { sourceFilePath } from "./workspace-state";
 import { normalizeTaskEvidence } from "./task-evidence";
 import {
   buildHotContextActionCue,
@@ -264,6 +268,8 @@ export type RuntimeLifecycleEventResponse = {
   hostedMail?: boolean;
   /** The profile's service has agent deals on (see agentDealsAdvertised); hook text then names the deal commands. */
   agentDeals?: boolean;
+  lessonNotices?: string[];
+  decisionNotices?: string[];
   mailNotices?: string[];
   mailNoticeToken?: string;
   mailNoticeSources?: Record<string, string>;
@@ -1006,7 +1012,13 @@ const buildHotState = (
     const finding = explicitMemory ?? importedHandoff ?? (toolEvidence ? HOT_TURN_IN_PROGRESS : null) ?? asString(payload.turnSummary) ?? asString(payload.turn_summary) ?? asString(payload.summary) ?? asString(assistant?.content) ?? summary;
     // Lifecycle acknowledgments describe transport, not findings. They must not
     // replace a completed turn's substantive checkpoint.
-    const evidence = normalizeTaskEvidence(payload.taskEvidence);
+    let evidence = normalizeTaskEvidence(payload.taskEvidence);
+    const kind = classifyFinding(finding) ?? (event.type === "turn.failed" ? "failure" : evidence?.sources.length ? "code" : undefined);
+    if (kind && !importedHandoff) {
+      const files = evidence?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
+      const basis = makeBasis(event.workspaceId,kind,files,explicitMemory ? "explicit save" : "observed turn",evidence?.workspace?.head ?? undefined);
+      evidence = { ...(evidence ?? {version:1,sources:[],coverage:"unavailable",omitted:0}), basis };
+    }
     if (explicitMemory || importedHandoff || evidence?.sources.length || (event.type !== "compact.started" && !/^(?:(?:Codex|Claude Code)\s+)?(?:session (?:started|ended)|(?:completed|failed) a hooked turn)[.!\s]/i.test(finding))) {
       // One imported handoff per workspace: a new import (or the same capsule again, from any
       // session) replaces the earlier one, so imports cannot crowd out the workspace's own history.
@@ -1568,6 +1580,7 @@ const shouldQueueColdBatch = (
 };
 
 export class RuntimeLifecycleManager {
+  private readonly recentDecisionPaths = new Map<string, string[]>();
   private readonly now: () => Date;
   private readonly hotWriteDebounceMs: number;
   private readonly coldBatchWindowMs: number;
@@ -1591,6 +1604,30 @@ export class RuntimeLifecycleManager {
     this.workerIntervalMs = deps.workerIntervalMs ?? DEFAULT_WORKER_INTERVAL_MS;
     this.maxQueueDepth = deps.maxQueueDepth ?? DEFAULT_MAX_QUEUE_DEPTH;
     this.maxQueueAttempts = deps.maxQueueAttempts ?? DEFAULT_MAX_QUEUE_ATTEMPTS;
+  }
+
+  /** Finish local writes saved by an interrupted process before the first
+   * reader can see the daemon. Hosted work stays on the background path. */
+  async restoreLocalHotWrites(): Promise<void> {
+    await this.withLock(async () => {
+      const governor = this.deps.loadContinuityGovernorState();
+      if (governor.paused || !governor.memoryScope.includeHotMemory) return;
+      const state = this.loadQueueState();
+      const restored = new Set<string>();
+      for (const item of state.items) {
+        if (item.kind !== "hot_write") continue;
+        const profile = this.deps.loadProfile(item.profileName);
+        if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") continue;
+        try {
+          await this.processQueueItem(item);
+          restored.add(item.id);
+        } catch { /* Keep the durable entry for the regular retry worker. */ }
+      }
+      if (restored.size) {
+        state.items = state.items.filter(item => !restored.has(item.id));
+        this.saveQueueState(state);
+      }
+    });
   }
 
   start(): void {
@@ -2310,7 +2347,34 @@ export class RuntimeLifecycleManager {
         warnings.push("Local runtime queue is under backpressure");
       }
 
-      return this.buildResponse(event, profile.memoryMode, processedState, inbox, dreamReview, obligations, contextPack, actions, warnings);
+      const result = this.buildResponse(event, profile.memoryMode, processedState, inbox, dreamReview, obligations, contextPack, actions, warnings);
+      if (event.workspaceId?.startsWith("repo:") && !continuity.paused && (localOnlyProfile || hotSyncEnabled()) &&
+          (profile.memoryMode === "assist" || profile.memoryMode === "auto") &&
+          mergeAllowedScopeWithGovernor(event.payload.allowedScope,continuity.memoryScope).includeHotMemory) {
+        // Separate from the hosted pack. Neither caller-supplied snapshots nor
+        // remote context text may contribute a decision.
+        const key = JSON.stringify([profileName,profile.npub,event.workspaceId,event.runtime,event.sessionId]);
+        const files = normalizeTaskEvidence(event.payload.taskEvidence)?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
+        if (files.length && event.sessionId) {
+          this.recentDecisionPaths.set(key,[...new Set([...files,...(this.recentDecisionPaths.get(key) ?? [])])].slice(0,8));
+          if (this.recentDecisionPaths.size > 100) this.recentDecisionPaths.delete(this.recentDecisionPaths.keys().next().value!);
+        }
+        if (event.type === "session.ended") this.recentDecisionPaths.delete(key);
+        if (event.type === "turn.started" && typeof event.payload.goal === "string" && event.payload.goal.trim()) {
+          try {
+            const all = readDecisions({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},event.workspaceId);
+            const lines = decisionPointers(all,event.runtime,event.payload.goal,this.recentDecisionPaths.get(key),event.workspaceId.slice(5));
+            if (lines.length) result.decisionNotices = lines;
+          } catch { warnings.push("Could not verify the project's decision history"); }
+          try {
+            const {lines} = lessonControl({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName},
+              event.workspaceId,{action:"pointers",prompt:event.payload.goal});
+            if (Array.isArray(lines) && lines.length) result.lessonNotices=lines;
+          } catch { warnings.push("Could not verify project lessons"); }
+          this.recentDecisionPaths.delete(key);
+        }
+      }
+      return result;
     });
 		// Only the opted-in turn waits for hosted recall. Hot capture and other turns keep the local path.
 		if (hotSyncEnabled() && response.contextPack && response.event.type === "turn.started" &&

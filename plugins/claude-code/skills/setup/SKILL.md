@@ -13,7 +13,9 @@ where the user wants automatic memory. Recommend the current project. Offer
 additional directories, all projects, or manual commands only. Confirm the
 profile for each directory; reuse an existing profile when the user selects
 one. Explain that source excerpts can preserve exact workspace text and reach
-the hosted service and later model prompts. Enable excerpts only on request.
+the hosted service and later model prompts. New bindings include excerpts by
+default. Offer `--source-excerpts off` to opt out. Preserve existing settings
+unless the user requests a change. Check the preview for the actual choice.
 
 1. Check `crosshead --help` and `crosshead workspace list --json`. If the CLI is
    missing or its help lacks `--scope`, explain the install and ask for explicit
