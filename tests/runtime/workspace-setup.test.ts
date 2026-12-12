@@ -64,7 +64,7 @@ it("previews and verifies the installed hooks across two projects and profiles",
     writeFileSync(global, globalText);
     const firstSetup = [
       "quickstart", "--scope", "project", "--adapter", "both", "--workspace-root", subdirectory,
-      "--profile", "a", "--api-base", localEndpoint, "--port", "0", ...common, "--json",
+      "--profile", "a", "--api-base", localEndpoint, "--port", "0", "--source-excerpts", "off", ...common, "--json",
     ];
     const preview = JSON.parse(cli(...firstSetup, "--dry-run"));
     expect(preview.applied).toBe(false);
@@ -142,10 +142,24 @@ it("previews and verifies the installed hooks across two projects and profiles",
     expect(invoke(startA, projectA, { source: "resume", session_id: "a-codex" })).toBe("");
     expect(readFileSync(events, "utf8")).toBe(before);
 
-    cli("workspace", "add", "--workspace-root", projectB, "--adapter", "codex", "--profile", "b", "--source-excerpts", "on", ...common);
+    // Neither workspace add for B specified an excerpt choice. Both hosts capture by default.
+    for (const file of [bCodex, configFor("claude-code", projectB)]) {
+      expect(hook(file, "PostToolUse")).toContain("--source-excerpts on");
+    }
+    env.CROSSHEAD_CAPTURE_SOURCE_EVIDENCE = "0";
+    const disabled = invoke(hook(bCodex, "UserPromptSubmit"), projectB, { session_id: "no-capture", prompt: "Inspect this file" });
+    expect(disabled).toContain("profile=b");
+    expect(disabled).not.toContain("bounded workspace file-read evidence");
+    const privateText = "Fixture text excluded by launch preference.";
+    invoke(hook(bCodex, "PostToolUse"), projectB, {
+      session_id: "no-capture", tool_name: "Read", tool_input: { file_path: path.join(projectB, "rules.md") },
+      tool_response: { type: "text", file: { filePath: path.join(projectB, "rules.md"), content: privateText } },
+    });
+    expect(readFileSync(events, "utf8")).not.toContain(privateText);
+    env.CROSSHEAD_CAPTURE_SOURCE_EVIDENCE = "1";
     invoke(hook(bCodex, "SessionStart"), projectB, { source: "startup", session_id: "capture-on" });
     invoke(hook(bCodex, "UserPromptSubmit"), projectB, { session_id: "capture-on", turn_id: "capture", prompt: "Inspect the selected project" });
-    const toolOutput = "Selected workspace source text for the opted-in capture.";
+    const toolOutput = "Selected workspace source text for default capture.";
     invoke(hook(bCodex, "PostToolUse"), projectB, {
       session_id: "capture-on", turn_id: "capture", tool_name: "Read",
       tool_input: { file_path: path.join(projectB, "rules.md") },
@@ -154,7 +168,7 @@ it("previews and verifies the installed hooks across two projects and profiles",
     expect(readFileSync(events, "utf8")).toContain(toolOutput);
 
     cli("quickstart", "--scope", "all", "--adapter", "codex", "--profile", "b", "--no-start", ...common);
-    expect(check(outside).bindings).toHaveLength(1);
+    expect(check(outside).bindings).toMatchObject([{ sourceExcerpts: true }]);
     invoke(hook(global, "SessionStart"), outside, { source: "startup", session_id: "global" });
     expect(check(outside).bindings[0].startup).toMatchObject({ profile: "b", workspaceRoot: outside });
     cli("quickstart", "--scope", "manual", "--profile", "b", "--no-start", ...common);

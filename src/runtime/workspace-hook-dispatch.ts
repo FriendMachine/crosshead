@@ -19,13 +19,13 @@ export const resolveWorkspaceHookDispatch = (
   // Every hook is evidence that a host is working, including the tool and
   // subagent hooks skipped below. Automatic updates wait for quiet hosts.
   recordHostActivity(resolveRuntimePaths(typeof flags.home === "string" ? flags.home : undefined));
-  if (isPostToolUse && (flags["source-excerpts"] === "off" || (!flags.binding && !taskEvidenceCaptureEnabled()))) return null;
+  if (isPostToolUse && (flags["source-excerpts"] === "off" || !taskEvidenceCaptureEnabled())) return null;
   const paths = resolveRuntimePaths(typeof flags.home === "string" ? flags.home : undefined);
   const policy = readWorkspacePolicyForHook(paths, normalized, flags.binding);
   if (policy === false) return null;
   const selected = policy?.bindings.find(binding => binding.host === host && binding.id === flags.binding);
   if ((policy && !selected) || (!policy && flags.binding !== undefined)) return null;
-  if (isPostToolUse && !(selected?.sourceExcerpts ?? taskEvidenceCaptureEnabled())) return null;
+  if (isPostToolUse && selected?.sourceExcerpts === false) return null;
   const payload = readPayload();
   // Both hosts can deliver ordinary turn and tool hooks on a child's behalf.
   // agent_type alone can also describe Claude Code's top-level --agent session.

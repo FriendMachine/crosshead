@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs, shellQuote } from "../adapter-utils";
+import { taskEvidenceCaptureEnabled } from "../task-evidence";
 import type { HookHost } from "../host-hook-spec";
 import { loadAdapterRecord, loadProfile, loadRuntimeConfig, resolveRuntimePaths } from "../runtime-persistence";
 import {
@@ -62,7 +63,7 @@ export const formatWorkspaceHookInspection = (inspection: ReturnType<typeof insp
   return [...overrides, ...inspection.bindings.map((binding) => {
     const status = workspaceBindingStatus(binding, inspection.workspace);
     return [
-      `${binding.host} · ${binding.root ?? "all projects"} · profile ${binding.profile} · ${status}`,
+      `${binding.host} · ${binding.root ?? "all projects"} · profile ${binding.profile} · ${status} · source excerpts ${binding.sourceExcerpts ? "on" : "off"}`,
       `  ${binding.file}`,
       ...(binding.startup ? [`  Startup observed ${binding.startup.observedAt}`] : []),
       ...(binding.resume ? [`  Resume observed ${binding.resume.observedAt}`] : []),
@@ -193,10 +194,14 @@ const guidedSetup = async (flags: Flags, fallbackProfile: string, profiles: stri
       const directory = scope === "project" ? await ask("Project directory", str(flags, "workspace-root") ?? process.cwd()) : process.cwd();
       const hosts = scope === "manual" ? [] : selectedHosts(await ask("Host (codex, claude-code, or both)", "codex"));
       const profile = await ask("Profile name (choose an existing name or enter a new one)", fallbackProfile);
-      let capture = false;
+      let capture: boolean | undefined;
       if (hosts.length) {
 	process.stderr.write("Checkpoints can include your prompt and a summary. Source excerpts also preserve exact text from workspace reads. Synced excerpts can reach the service and later model prompts.\n");
-	capture = /^y(es)?$/i.test(await ask("Include source excerpts?", "no"));
+	// Leave the choice unset on Enter so each existing host keeps its own preference.
+	const fallback = taskEvidenceCaptureEnabled() ? "yes" : "no";
+	const answer = (await terminal.question(`Include source excerpts? [${fallback} for new hooks, Enter keeps existing settings] `)).trim();
+	if (answer && !/^(y(es)?|no?)$/i.test(answer)) throw new Error("Choose yes or no for source excerpts");
+	if (answer) capture = /^y/i.test(answer);
       }
       targets.push({ directory, hosts, profile, sourceExcerpts: capture });
     } while (scope === "project" && /^y(es)?$/i.test(await ask("Add another project?", "no")));

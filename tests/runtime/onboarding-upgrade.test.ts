@@ -1,7 +1,8 @@
 import { workspaceHotScope } from "../../src/runtime/workspace-hot-memory";
 import { shellQuote } from "../../src/runtime/adapter-utils";
 import * as workspaceHooks from "../../src/runtime/workspace-hooks";
-import { workspaceHooksFromCli } from "../../src/runtime/cli/workspace";
+import { Interface } from "node:readline/promises";
+import { scopedQuickstartFromCli, workspaceHooksFromCli } from "../../src/runtime/cli/workspace";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -333,10 +334,35 @@ describe("legacy onboarding upgrades", () => {
     expect(shouldGuideQuickstart(["--profile=work"], true)).toBe(false);
   });
 
+  it("defaults guided setup to excerpts and keeps each existing host's choice on Enter", async () => {
+    const f = fixture(); await profile(f.home, "work");
+    const flags = {
+      home: f.home, "codex-home": f.codexHome, "claude-home": f.claudeHome,
+      "workspace-root": f.project, profile: "work", "dry-run": true, json: true,
+    };
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const question = vi.spyOn(Interface.prototype, "question");
+    const preview = async (answer: string) => {
+      question.mockImplementation(async prompt => {
+	if (prompt.startsWith("Host (")) return "both";
+	if (prompt.startsWith("Include source excerpts?")) return answer;
+	return "";
+      });
+      const result = await scopedQuickstartFromCli(flags, { cliScriptPath: cliFile, daemonScriptPath: daemonFile }, true);
+      return Object.fromEntries(JSON.parse(result).bindings.map((b: workspaceHooks.WorkspaceHookBinding) => [b.host, b.sourceExcerpts]));
+    };
+    expect(await preview("")).toEqual({ codex: true, "claude-code": true });
+    expect(await preview("no")).toEqual({ codex: false, "claude-code": false });
+    f.cli("quickstart", "--scope", "project", "--adapter", "codex", "--profile", "work", "--source-excerpts", "off", "--no-start");
+    expect(await preview("")).toEqual({ codex: false, "claude-code": true });
+    expect(await preview("yes")).toEqual({ codex: true, "claude-code": true });
+  });
+
   it("omits disabled tool hooks and removes prior disabled registrations without touching custom hooks", async () => {
     const f = fixture(); await profile(f.home, "work");
     const args = ["workspace", "add", "--workspace-root", f.project, "--adapter", "both", "--profile", "work", "--codex-home", f.codexHome, "--claude-home", f.claudeHome];
-    f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "work", "--codex-home", f.codexHome, "--claude-home", f.claudeHome, "--no-start");
+    f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "work", "--codex-home", f.codexHome, "--claude-home", f.claudeHome, "--no-start", "--source-excerpts", "off");
+    f.cli(...args); // Reapplying the default must preserve both opt-outs.
     for (const host of ["codex", "claude-code"] as const) {
       const file = f.hooks(host).file, data = JSON.parse(readFileSync(file, "utf8"));
       expect(data.hooks.PostToolUse).toBeUndefined(); expect(data.hooks.PostToolUseFailure).toBeUndefined();

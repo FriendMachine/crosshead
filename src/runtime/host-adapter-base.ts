@@ -209,10 +209,13 @@ export abstract class HostRuntimeAdapterBase {
     return this.client.sendAgentMail(request, profileName);
   }
 
+  // Either the saved workspace preference or a per-launch opt-out can disable capture.
+  private get sourceExcerptsEnabled(): boolean {
+    return this.config.sourceExcerpts !== false && taskEvidenceCaptureEnabled();
+  }
+
   async captureTaskEvidence(file: string | null, sessionId: string, workspaceRoot: string, since?: string | null, goal?: string | null): Promise<TaskEvidence | undefined> {
-    // Scoped setup stores the capture choice independently of memory mode.
-    // Legacy installs continue using their environment capture policy.
-    if (!(this.config.sourceExcerpts ?? taskEvidenceCaptureEnabled())) return undefined;
+    if (!this.sourceExcerptsEnabled) return undefined;
     // Check the current profile at capture time, including a mode change during
     // this turn. Never inspect tool output when automatic memory is disabled.
     const status = await this.client.status(this.config.profileName).catch(() => null);
@@ -323,11 +326,11 @@ export abstract class HostRuntimeAdapterBase {
 
   /**
    * Checkpoint what one finished tool call showed, before the turn ends. Same
-   * opt-in and memory-mode gates as captureTaskEvidence. Returns whether
+   * capture and memory-mode gates as captureTaskEvidence. Returns whether
    * anything was recorded.
    */
   async recordToolEvidence(input: HostAdapterToolEvidenceRequest): Promise<boolean> {
-    if (!(this.config.sourceExcerpts ?? taskEvidenceCaptureEnabled())) return false;
+    if (!this.sourceExcerptsEnabled) return false;
     const observed = evidenceFromToolCall(input.toolName, input.toolInput, input.toolResponse, input.workspaceRoot, nowIso(), input.failed === true);
     if (!observed.sources.length) return false;
     const profileName = input.profileName ?? this.config.profileName;
@@ -461,7 +464,7 @@ export abstract class HostRuntimeAdapterBase {
       mode: response.mode,
       hostedMail: response.hostedMail,
       agentDeals: response.agentDeals,
-      sourceExcerpts: this.config.sourceExcerpts ?? taskEvidenceCaptureEnabled(),
+      sourceExcerpts: this.sourceExcerptsEnabled,
       workspaceId: this.config.workspaceOnly ? workspaceId : undefined,
       status: null,
       manifest: null,

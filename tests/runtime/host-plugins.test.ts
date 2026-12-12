@@ -113,7 +113,7 @@ describe("host plugin files", () => {
 		"1.0.1": "1fcdad297292b4ac92cf109a9b29da8f26928710099f028e53c12ae9c45ab5e6",
 		"1.1.0": "afca3f9cf117ed90071a265abd0fa6ebe4d0cb22d1b0e344d20ce70af16d3a9b",
 		"1.2.0": "0fa7de4ce73cb71b04d44a57ceef7707864973ffae5b3dba4dffafd22d5e348d",
-		"1.3.0": "46d0e69f18d39b39617aeef6feb43ff2d3bc9c638b41e2ae3fa7e63cda2df514",
+		"1.3.0": "ccfd1caad7d2196193009b4aeb948742d945ffd01433cca21a85ef812e0a1972",
 	};
 	it("generated plugin content is pinned to CROSSHEAD_HOST_PLUGIN_VERSION", () => {
 		const files = renderHostPluginFiles(spec) as Record<string, string>;

@@ -12,6 +12,7 @@ export { workspaceProjectRoot } from "./workspace-identity";
 import { loadProfile, profileFile, resolveRuntimePaths, type RuntimePaths } from "./runtime-persistence";
 import { isLocalOnlyRuntimeProfile, legacyOwnerFile, localHotMemoryAdoptionSnapshot, planLegacyLocalHotOwner, planLocalHotMemoryAdoption } from "./local-hot-memory";
 import { isRuntimeProfileName, resolveClaudeCodeHostHome, resolveCodexHostHome } from "./runtime-env";
+import { taskEvidenceCaptureEnabled } from "./task-evidence";
 
 export type HookScope = "project" | "all" | "manual";
 export type WorkspaceHookBinding = {
@@ -382,7 +383,7 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
       const inheritLegacy = existing?.profile === target.profile && existing.legacyNpub === selectedProfile?.npub;
       const legacyUnscoped = (inheritLegacy ? existing?.legacyUnscoped : undefined) ?? (!previous && root !== null && Boolean(selectedProfile) &&
 	new Set(options.targets.filter((entry) => entry.profile === target.profile).map((entry) => workspaceProjectRoot(entry.directory))).size === 1);
-      const sourceExcerpts = target.sourceExcerpts ?? existing?.sourceExcerpts ?? false;
+      const sourceExcerpts = target.sourceExcerpts ?? existing?.sourceExcerpts ?? taskEvidenceCaptureEnabled();
       if (existing?.profile === target.profile && existing.sourceExcerpts === sourceExcerpts &&
 	  existing.hostHome === resolvedHome && (existing.registration ?? "project") === registration) continue;
       policy.bindings = policy.bindings.filter((binding) => binding !== existing);
