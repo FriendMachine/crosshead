@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { schnorr } from "@noble/curves/secp256k1";
+import { canonicalHotSync } from "../../src/runtime/hot-sync-signing";
 import { afterEach,expect,it } from "vitest";
 import { generateSecretKey,getPublicKey,nip19 } from "nostr-tools";
 import { mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync } from "node:fs";
@@ -22,7 +25,7 @@ const fixture=()=>{
     const observe=(id:string,incident:string,extra={})=>run("observe",id,{problem:"workspace-setup",incident,
       conditions:"stale registration",workaround:"Restart bridge",outcome:"fixed",...extra});
     const lines=(prompt="repair workspace setup")=>run("pointers",undefined,{prompt}).lines;
-    return {cfg,run,save,observe,lines};
+    return {cfg,key,run,save,observe,lines};
   };
   const owner=agent("owner"), a=agent("A"), b=agent("B"), c=agent("C");
   owner.run("init");
@@ -75,6 +78,61 @@ it("deduplicates retries, ancestry and self-reports, preserves counterexamples a
   owner.run("retire",corrected.id);
   expect(c.lines()).toEqual([]);
 });
+it.each(["failed","unaffected"])("keeps original citations on support and suspends on %s",outcome=>{
+  const {a,b,c,owner,approval,review,workspace}=fixture();
+  a.observe(a.save(),"one");
+  b.observe(b.save(),"two");
+  const lesson=owner.run("approve",review()[0].id,approval);
+  c.run("accept",lesson.id);
+  owner.observe(owner.save(),"three");
+  expect(c.lines()[0]).toContain("Review 2 sources");
+  expect(lessonControl({...c.cfg,origin:"https://different.example"},workspace,{action:"pointers",prompt:"workspace setup"})).toEqual({lines:[]});
+  b.observe(b.save(),"four",{outcome});
+  expect(c.lines()).toEqual([]);
+});
+
+it.each(["entries","bytes"])("reserves revocation space in a legacy log full by %s",limit=>{
+  const {a,b,c,owner,approval,review,dir}=fixture();
+  const observation=a.observe(a.save(),"one");
+  b.observe(b.save(),"two");
+  const lesson=owner.run("approve",review()[0].id,approval);
+  c.run("accept",lesson.id);
+  const folder=path.join(dir,"project-lessons");
+  const file=path.join(folder,readdirSync(folder)[0]);
+  const rows=JSON.parse(readFileSync(file,"utf8"));
+  // Older clients allowed repeated signed accepts. Grow a valid chain in one pass.
+  const {signature:_,id:__,...accept}=rows.at(-1);
+  const sign=(padding:number)=>{
+    const data={...accept,prev:rows.at(-1).id,data:{padding:"a".repeat(padding)}};
+    const id=createHash("sha256").update("crosshead-project-lessons-v1\n"+canonicalHotSync(data)).digest("hex");
+    rows.push({...data,id,signature:Buffer.from(schnorr.sign(id,c.key)).toString("hex")});
+  };
+  if(limit==="entries") while(rows.length<512) sign(0);
+  else {
+    const length=Buffer.byteLength(JSON.stringify(rows));
+    sign(0);
+    const entryBytes=Buffer.byteLength(JSON.stringify(rows))-length;
+    rows.pop();
+    sign(1024*1024-length-entryBytes);
+  }
+  writeFileSync(file,JSON.stringify(rows));
+  expect(c.lines()).toHaveLength(1);
+  expect(()=>owner.run("grant",nip19.npubEncode(getPublicKey(generateSecretKey())))).toThrow(/full/);
+  if(limit==="entries") {
+    owner.run("revoke",c.cfg.npub);
+    expect(c.lines()).toEqual([]);
+    expect(()=>owner.run("revoke",c.cfg.npub)).toThrow();
+    b.run("leave");
+  } else {
+    a.run("withdraw",observation.id);
+    expect(c.lines()).toEqual([]);
+    expect(()=>a.run("withdraw",observation.id)).toThrow();
+    c.run("leave");
+  }
+  owner.run("retire",lesson.id);
+  expect(owner.run("list").lessons).toEqual([]);
+},30000);
+
 it.each(["revoke","withdraw","reject","stale","leave","tamper"])("fails closed after %s",kind=>{
   const {a,b,c,owner,review,approval,dir,file,enroll}=fixture();
   const observation=a.observe(a.save(),"first");

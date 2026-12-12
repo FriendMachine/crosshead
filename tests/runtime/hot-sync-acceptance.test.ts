@@ -83,6 +83,43 @@ describe("local-first hot-memory acceptance", () => {
 		expect(readDecisions(b,"repo:/first")).toEqual([]);
 		expect(readDecisions({...b,profileName:"personal"},"repo:/second")).toEqual([]);
 	});
+	it.each(["count","bytes"])("keeps an overflowing decision merge exportable by %s and isolates recovery", async limit => {
+		vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED","true");
+		const cloud = new Cloud(), id = identity(), client = cloud.client(id.npub);
+		for (const method of ["hotSyncCapabilities","listHotSync","readHotMemory","readHotSync","writeHotSync","resetHotSync"] as const)
+			vi.spyOn(HostedOnlyBotsClient.prototype,method).mockImplementation(client[method] as any);
+		const a = {origin:"https://crosshead.sh", ...id, profileName:"default",stateDir:home()};
+		const b = {...a,stateDir:home()};
+		const ma = getHotSyncManager(a), mb = getHotSyncManager(b);
+		ma.link("/first","test"); mb.link("/second","test");
+		const n = limit==="count" ? 32 : 24;
+		const input = {approve:true,origin:"user",choice:"Keep polling",because:"The vendor drops events",scope:["sync"],
+			...(limit==="bytes" ? {because:"文".repeat(390),choice:"選".repeat(235),rejected:"避".repeat(230)} : {})};
+		const saved = new Set();
+		for(let i=0;i<n;i++) saved.add(decisionControl(a,"repo:/first",input).id);
+		for(let i=0;i<=n;i++) saved.add(decisionControl(b,"repo:/second",input).id);
+		for(let i=0;i<n;i++) await ma.flush();
+		await mb.flush();
+		await stopHotSyncManagers(b.stateDir);
+		const resumed=getHotSyncManager(b);
+		const exported=decisionControl(b,"repo:/second",{action:"list"}).decisions as {id:string}[];
+		expect(new Set(exported.map(d=>d.id))).toEqual(saved);
+		expect(()=>decisionControl(b,"repo:/second",input)).toThrow(/full/);
+		const scopes=resumed.status().scopes as {scope:string,error:string,pending:number}[];
+		const blocked=scopes.find(s=>s.error==="decision_history_full")!;
+		expect(blocked.pending).toBe(n+1);
+		expect(resumed.read(blocked.scope,true)).toMatchObject({
+			sync:{pending:true,pendingCount:n+1,error:"decision_history_full"}
+		});
+		resumed.capture("codex",checkpoint("unrelated"));
+		await resumed.flush();
+		expect(cloud.accepted).toContain("unrelated");
+		expect([...cloud.rows.values()].find(row=>row.scope===blocked.scope)?.revision).toBe(n);
+		resumed.reset(blocked.scope);
+		await resumed.flush();
+		expect(readDecisions(b,"repo:/second")).toEqual([]);
+		expect(decisionControl(b,"repo:/second",input).saved).toBe(true);
+	},30000);
 	it("bounds background capability, scope-discovery and legacy-read traffic during repeated captures", async () => {
 		const cloud = new Cloud(), id = identity(), client = cloud.client(id.npub);
 		const capabilities = vi.spyOn(client, "hotSyncCapabilities"), discovery = vi.spyOn(client, "listHotSync"), legacy = vi.spyOn(client, "readHotMemory");

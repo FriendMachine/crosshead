@@ -342,8 +342,9 @@ describe("legacy onboarding upgrades", () => {
     };
     vi.spyOn(process.stderr, "write").mockReturnValue(true);
     const question = vi.spyOn(Interface.prototype, "question");
-    const preview = async (answer: string) => {
+    const preview = async (answer: string, choice = "1") => {
       question.mockImplementation(async prompt => {
+	if (prompt.startsWith("Choose 1")) return choice;
 	if (prompt.startsWith("Host (")) return "both";
 	if (prompt.startsWith("Include source excerpts?")) return answer;
 	return "";
@@ -356,6 +357,17 @@ describe("legacy onboarding upgrades", () => {
     f.cli("quickstart", "--scope", "project", "--adapter", "codex", "--profile", "work", "--source-excerpts", "off", "--no-start");
     expect(await preview("")).toEqual({ codex: false, "claude-code": true });
     expect(await preview("yes")).toEqual({ codex: true, "claude-code": true });
+    const mixed = { codex: false, "claude-code": true };
+    expect(await preview("", "2")).toEqual(mixed);
+    const setup = (scope:string, adapter:string, ...args:string[]) =>
+      f.cli("quickstart", "--scope", scope, "--adapter", adapter, "--profile", "work", "--no-start", ...args);
+    setup("all", "both");
+    expect(await preview("")).toEqual(mixed);
+    setup("manual", "both");
+    setup("project", "claude-code");
+    expect(await preview("")).toEqual(mixed);
+    setup("all", "both", "--source-excerpts", "on");
+    expect(await preview("")).toEqual({ codex:true, "claude-code":true });
   });
 
   it("omits disabled tool hooks and removes prior disabled registrations without touching custom hooks", async () => {

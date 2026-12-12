@@ -65,12 +65,36 @@ describe("signed project reasoning",()=>{
     const lines = (host:string) => decisionPointers(read(),host,"continue",["vendor.ts"]);
     expect(lines("codex")[0]).toContain("Special service agreement");
     expect(lines("claude-code")[0]).not.toContain("Special service agreement");
+    const next = save({parent,action:"reaffirm",because:"Still valid",evidence:["vendor.ts"]});
+    expect(lines("codex")[0]).toContain("Special service agreement");
+    expect(lines("claude-code")[0]).toContain("Still valid");
+    save({parent:next.id,action:"supersede",choice:"Change global policy"});
+    expect(lines("codex")[0]).toContain("Special service agreement");
+    expect(lines("claude-code")[0]).toContain("Change global policy");
     expect(decisionPointers(read(),"codex","format receipts")).toEqual([]);
     for(let i=0;i<4;i++) save({choice:"x".repeat(240),because:"a".repeat(399)});
     expect(lines("claude-code")).toHaveLength(2);
     expect(lines("claude-code").join("").length).toBeLessThan(1440);
     expect(()=>retainHotSync({version:HOT_SYNC_VERSION,namespace:"project",scope:"ws-decision-v1-"+"1".repeat(32),
       epoch:0,checkpoints:Array(65).fill({})})).toThrow(/full/);
+  });
+  it.each([8,9])("round trips a resolution of %i independently signed tips",count=>{
+    const {config,workspace,save,read}=fixture();
+    const root=save().id;
+    const scope="decision-v1";
+    const manager=getHotSyncManager(config);
+    const tip=save({action:"supersede",parent:root,choice:"Queue"});
+    const ids=[tip.id];
+    for(let i=1;i<count;i++){
+      const id=i.toString().padStart(24,"0");
+      ids.push(id);
+      manager.capture(scope,{id,runtime:scope,workspaceId:workspace,occurredAt:String(tip.date),
+	goal:"",summary:"",evidence:{...read().find(d=>d.id===tip.id),id}});
+    }
+    expect(decisionPointers(read(),"codex","sync latency")[0]).toContain("Disputed");
+    const resolved=save({action:"supersede",parent:tip.id,resolve:ids.slice(1),choice:"Combined"});
+    expect(read().find(d=>d.id===resolved.id)?.parents).toHaveLength(count);
+    expect(decisionPointers(read(),"codex","sync latency")[0]).toContain("Combined");
   });
   it("rejects inferred intent, secret paths and ambiguous changes without writing",()=>{
     const {save,read} = fixture();

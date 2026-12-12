@@ -35,10 +35,12 @@ function text(value: unknown, field: string, max: number, optional = false): str
   return value.trim();
 }
 
-function list(value: unknown, field: string, required: boolean): string[] {
+// A bounded partition has at most 64 revisions, including the root.
+const maxParents = 63;
+function list(value: unknown, field: string, required: boolean, limit = 8): string[] {
   if (!required && value === undefined) return [];
-  if (!Array.isArray(value) || (required && !value.length) || value.length > 8)
-    throw new Error(field + " needs " + (required ? "1" : "0") + " to 8 entries");
+  if (!Array.isArray(value) || (required && !value.length) || value.length > limit)
+    throw new Error(field + " needs " + (required ? "1" : "0") + " to " + limit + " entries");
   return [...new Set(value.map(item => {
     const v = text(item, field, 160);
     if (privateEvidencePath(v) || v.startsWith("/") || v.includes("\\") || v.split("/").includes("..") ||
@@ -75,7 +77,7 @@ export function readDecisions(config: HotSyncConfig, workspace: string): Decisio
   const all = entries.map((entry): Decision => {
     const data = entry.evidence as Decision;
     if (data?.version !== 1 || entry.id !== data.id || !idPattern.test(data.id) || entry.occurredAt !== data.date ||
-        !Array.isArray(data.parents) || data.parents.length > 8 || data.parents.some(p => !idPattern.test(p)) ||
+	!Array.isArray(data.parents) || data.parents.length > maxParents || data.parents.some(p => !idPattern.test(p)) ||
         (data.action === "record") !== (data.parents.length === 0) || data.origin === "proposal")
       throw new Error("Invalid signed decision");
     return { version:1, id:data.id, date:data.date, parents:data.parents, basis:parseBasis(data.basis), ...readFields({...data}) };
@@ -135,7 +137,7 @@ export function decisionControl(config: HotSyncConfig, workspace: string, input:
   const parent = input.parent === undefined ? undefined : find(input.parent);
   const action = input.action ?? "record";
   if ((action === "record") === !!parent) throw new Error("Revisit an existing record by ID");
-  const parents = parent ? [parent,...list(input.resolve, "resolve", false).map(find)] : [];
+  const parents = parent ? [...new Set([parent,...list(input.resolve, "resolve", false, maxParents - 1).map(find)])] : [];
   if (parent) {
     if (parents.some(d => d.host !== parent.host || rootOf(all,d).id !== rootOf(all,parent).id || view(all,d).status === "superseded"))
       throw new Error("Revisit the current revision of a single decision");
@@ -184,7 +186,9 @@ export function scopeMatches(scope: string[], prompt: string, paths: string[]): 
 export function applicableDecisions(all: Decision[], host: string) {
   return all.filter(d => !d.parents.length && (!d.host || d.host === host)).map(root => {
     const family = all.filter(d => rootOf(all,d).id === root.id && (!d.host || d.host === host));
-    const tips = heads(family);
+    // Global successors and host exceptions evolve independently.
+    const overrides = family.filter(d => d.host === host);
+    const tips = heads(overrides.length ? overrides : family);
     return { root, tips };
   });
 }

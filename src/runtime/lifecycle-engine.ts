@@ -882,6 +882,9 @@ const normalizeTranscriptItem = (entry: Record<string, unknown>): RuntimeColdBat
   };
 };
 
+const newerHotSnapshot = (current: Record<string, unknown>, previous: Record<string, unknown>) =>
+  Date.parse(String(current.updatedAt)) > Date.parse(String(previous.updatedAt));
+
 const parseStructuredHotState = (content: string): Record<string, unknown> => {
   if (content.trim().length === 0) {
     return {};
@@ -1013,10 +1016,12 @@ const buildHotState = (
     // Lifecycle acknowledgments describe transport, not findings. They must not
     // replace a completed turn's substantive checkpoint.
     let evidence = normalizeTaskEvidence(payload.taskEvidence);
-    const kind = classifyFinding(finding) ?? (event.type === "turn.failed" ? "failure" : evidence?.sources.length ? "code" : undefined);
+    const files = evidence?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
+    const kind = classifyFinding(finding) ?? (event.type === "turn.failed" ? "failure" : files.length ? "code" : undefined);
     if (kind && !importedHandoff) {
-      const files = evidence?.sources.flatMap(s => sourceFilePath(s.source) ?? []) ?? [];
-      const basis = makeBasis(event.workspaceId,kind,files,explicitMemory ? "explicit save" : "observed turn",evidence?.workspace?.head ?? undefined);
+      // A command transcript alone does not bind the result to every file at HEAD.
+      const revision = files.length ? evidence?.workspace?.head ?? undefined : undefined;
+      const basis = makeBasis(event.workspaceId,kind,files,explicitMemory ? "explicit save" : "observed turn",revision);
       evidence = { ...(evidence ?? {version:1,sources:[],coverage:"unavailable",omitted:0}), basis };
     }
     if (explicitMemory || importedHandoff || evidence?.sources.length || (event.type !== "compact.started" && !/^(?:(?:Codex|Claude Code)\s+)?(?:session (?:started|ended)|(?:completed|failed) a hooked turn)[.!\s]/i.test(finding))) {
@@ -1616,10 +1621,10 @@ export class RuntimeLifecycleManager {
       const restored = new Set<string>();
       for (const item of state.items) {
         if (item.kind !== "hot_write") continue;
-        const profile = this.deps.loadProfile(item.profileName);
-        if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") continue;
         try {
-          await this.processQueueItem(item);
+	  const profile = this.deps.loadProfile(item.profileName);
+	  if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") continue;
+	  await this.processQueueItem(item, true);
           restored.add(item.id);
         } catch { /* Keep the durable entry for the regular retry worker. */ }
       }
@@ -2099,11 +2104,27 @@ export class RuntimeLifecycleManager {
 					const currentHot = selectWorkspaceHotState(
 						parseStructuredHotState(String(partition.content ?? "")), parseStructuredHotState(String(alias.content ?? "")), event.workspaceId
 					);
-					const pending = state.items.slice().reverse().find(
-						(item): item is Extract<RuntimeQueueItem, { kind: "hot_write" }> =>
-							item.kind === "hot_write" && item.profileName === event.profileName && item.payload.scope === scope && item.workspaceId === event.workspaceId
-					);
-					const hotState = buildHotState(pending?.payload.hotState ?? currentHot, event, this.hotCheckpointLastUsed());
+					// Retry scheduling may reorder the queue. A claimed item can also
+					// be followed by another snapshot before the claim is released.
+					let pending: Extract<RuntimeQueueItem, {kind:"hot_write"}> | undefined;
+					for (const item of state.items) {
+						if (item.kind !== "hot_write" || item.profileName !== event.profileName ||
+							item.payload.scope !== scope || item.workspaceId !== event.workspaceId) continue;
+						if (!localOnlyProfile || !pending || !newerHotSnapshot(pending.payload.hotState, item.payload.hotState))
+							pending = item;
+					}
+					// A delayed retry may predate a successor already committed to disk.
+					const base = pending && !(localOnlyProfile && pending.attempts > 0 && newerHotSnapshot(currentHot, pending.payload.hotState))
+						? pending.payload.hotState : currentHot;
+					const hotState = buildHotState(base, event, this.hotCheckpointLastUsed());
+					// Event time is supplied by the host and may go backwards. Keep
+					// local snapshot updates ordered even when a late event needs a
+					// retry. Each checkpoint still carries its actual occurrence time.
+					if (localOnlyProfile) {
+						const prior = Math.max(Date.parse(String(base.updatedAt)) || 0, Date.parse(String(currentHot.updatedAt)) || 0);
+						if (prior >= Date.parse(event.occurredAt) && prior < 8.64e15)
+							hotState.updatedAt = new Date(prior + 1).toISOString();
+					}
 					const queued = this.enqueueHotWrite(state, event, hotState, {
 						immediate: event.type === "compact.started" || event.type === "compact.completed",
 					});
@@ -2550,6 +2571,13 @@ export class RuntimeLifecycleManager {
     finally { if (this.detachedFlush === operation) this.detachedFlush = null; }
   }
 
+  // Selection and diagnostics must tolerate an unreadable profile. Execution
+  // still goes through resolveProfile and requires valid credentials.
+  private queueProfile(name: string): RuntimeLifecycleProfile | null {
+    try { return this.deps.loadProfile(name); }
+    catch { return null; }
+  }
+
   private async flushDetachedQueue(force: boolean): Promise<void> {
     const claimed = await this.withLock(async () => {
       if (this.deps.loadContinuityGovernorState().paused) return null;
@@ -2559,8 +2587,8 @@ export class RuntimeLifecycleManager {
       const items = state.items.filter(item => {
 				// Retained hosted snapshots are recovery data, never late legacy uploads.
 				if (item.kind === "hot_write") {
-					const profile = this.deps.loadProfile(item.profileName);
-					if (!profile || !isLocalOnlyRuntimeProfile(profile)) return false;
+					const profile = this.queueProfile(item.profileName);
+					if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") return false;
 				}
 				return !this.claimedQueueItems.has(item.id) && (force || Date.parse(item.availableAt) <= now);
       });
@@ -3211,7 +3239,8 @@ export class RuntimeLifecycleManager {
     const key = `hot:${event.profileName}:${workspaceHotScope(scope, event.workspaceId) || "global"}`;
     const now = this.now();
     const dueAt = options.immediate ? now.toISOString() : new Date(now.getTime() + this.hotWriteDebounceMs).toISOString();
-    const existing = state.items.find(
+    // Replace only unclaimed work. Leave an in-flight snapshot untouched.
+    const existing = state.items.slice().reverse().find(
       (item): item is Extract<RuntimeQueueItem, { kind: "hot_write" }> => item.kind === "hot_write" && item.key === key && !this.claimedQueueItems.has(item.id)
     );
     if (existing) {
@@ -3221,6 +3250,10 @@ export class RuntimeLifecycleManager {
       existing.availableAt = dueAt;
       existing.payload.hotState = hotState;
       existing.payload.scope = scope;
+      // The new snapshot incorporates the latest queued state. An older
+      // unclaimed retry for this same key must never overwrite it later.
+      state.items = state.items.filter(item => item.kind !== "hot_write" || item.key !== key || this.claimedQueueItems.has(item.id));
+      state.items.push(existing);
       return existing;
     }
     const item: Extract<RuntimeQueueItem, { kind: "hot_write" }> = {
@@ -3337,7 +3370,7 @@ export class RuntimeLifecycleManager {
           profileName: item.profileName,
           type: item.kind === "cold_batch" ? "cold_batch" : item.kind,
           status: "completed",
-          mode: this.deps.loadProfile(item.profileName)?.memoryMode ?? "assist",
+	  mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist",
           reason:
             item.kind === "hot_write"
               ? "Flushed hot-memory update"
@@ -3382,7 +3415,7 @@ export class RuntimeLifecycleManager {
               profileName: item.profileName,
               type: "queue_retry",
               status: "retrying",
-              mode: this.deps.loadProfile(item.profileName)?.memoryMode ?? "assist",
+	      mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist",
               reason: "Retrying cold batch after dropping stale or foreign context-pack evidence",
               queueItemId: item.id,
               details: {
@@ -3399,7 +3432,7 @@ export class RuntimeLifecycleManager {
             profileName: item.profileName,
             type: "cold_batch",
             status: "skipped",
-            mode: this.deps.loadProfile(item.profileName)?.memoryMode ?? "assist",
+	    mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist",
             reason: "Hosted cold ingest rejected stale or foreign pack_id; dropped non-retryable continuity evidence",
             queueItemId: item.id,
             details: {
@@ -3418,7 +3451,7 @@ export class RuntimeLifecycleManager {
             profileName: item.profileName,
             type: "queue_dead_letter",
             status: "failed",
-            mode: this.deps.loadProfile(item.profileName)?.memoryMode ?? "assist",
+	    mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist",
             reason: message,
             queueItemId: item.id,
             details: {
@@ -3439,7 +3472,7 @@ export class RuntimeLifecycleManager {
             profileName: item.profileName,
             type: "queue_retry",
             status: "retrying",
-            mode: this.deps.loadProfile(item.profileName)?.memoryMode ?? "assist",
+	    mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist",
             reason: message,
             queueItemId: item.id,
             details: {
@@ -3458,13 +3491,21 @@ export class RuntimeLifecycleManager {
     return state;
   }
 
-  private async processQueueItem(item: RuntimeQueueItem): Promise<Record<string, unknown> | null> {
+  private async processQueueItem(item: RuntimeQueueItem, restoring = false): Promise<Record<string, unknown> | null> {
     const { profile, secret } = this.resolveProfile(item.profileName);
     if (item.kind === "hot_write" && isLocalOnlyRuntimeProfile(profile)) {
       const partition = workspaceHotScope(item.payload.scope, item.workspaceId);
       const content = JSON.stringify(item.payload.hotState, null, 2);
-      if (partition !== item.payload.scope) writeLocalHotMemory(this.deps.paths.state, content, partition, profile);
-      writeLocalHotMemory(this.deps.paths.state, content, item.payload.scope, profile);
+      for (const scope of new Set([partition, item.payload.scope])) {
+	if (restoring || item.attempts > 0) {
+	  // A retry can remain durable after its successor has already landed.
+	  // Compare each destination separately because the alias spans projects.
+	  const stored = readLocalHotMemory(this.deps.paths.state, scope, profile);
+	  const current = parseStructuredHotState(String(stored.content ?? ""));
+	  if (newerHotSnapshot(current, item.payload.hotState)) continue;
+	}
+	writeLocalHotMemory(this.deps.paths.state, content, scope, profile);
+      }
       return null;
     }
     const client = this.buildClient(profile, secret);

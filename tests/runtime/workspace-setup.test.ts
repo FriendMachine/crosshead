@@ -44,6 +44,15 @@ it("previews and verifies the installed hooks across two projects and profiles",
   };
   const common = ["--codex-home", codexHome, "--claude-home", claudeHome];
   try {
+    for (const command of ["quickstart", "onboard"]) {
+      for (const adapter of ["codex", "claude-code"]) {
+	const run = spawnSync(process.execPath, [cliScript, command, "--home", home, "--adapter", adapter,
+	  "--source-excerpts", "off", "--no-start", ...common], { env, encoding: "utf8" });
+	expect(run.status).toBe(1);
+	expect(run.stderr).toContain("--scope project");
+	expect(existsSync(home)).toBe(false);
+      }
+    }
     for (const dir of [codexHome, claudeHome, path.join(projectA, ".git"), path.join(projectB, ".git"), subdirectory, path.join(nestedRepo, ".git"), outside]) {
       mkdirSync(dir, { recursive: true });
     }
@@ -168,7 +177,7 @@ it("previews and verifies the installed hooks across two projects and profiles",
     expect(readFileSync(events, "utf8")).toContain(toolOutput);
 
     cli("quickstart", "--scope", "all", "--adapter", "codex", "--profile", "b", "--no-start", ...common);
-    expect(check(outside).bindings).toMatchObject([{ sourceExcerpts: true }]);
+    expect(check(outside).bindings).toMatchObject([{ sourceExcerpts: false }]);
     invoke(hook(global, "SessionStart"), outside, { source: "startup", session_id: "global" });
     expect(check(outside).bindings[0].startup).toMatchObject({ profile: "b", workspaceRoot: outside });
     cli("quickstart", "--scope", "manual", "--profile", "b", "--no-start", ...common);

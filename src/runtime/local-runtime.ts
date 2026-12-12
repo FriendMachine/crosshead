@@ -8,7 +8,7 @@ import {
 } from "./archive-recall";
 import { startTokenUsageSync } from "./token-usage-sync";
 import { parsePrivateMemoryErasureChallenge, signPrivateMemoryErasureChallenge } from "./erasure-proof";
-import { lessonControl } from "./project-lessons";
+import { closesLessonAccess, lessonControl } from "./project-lessons";
 import { reviewDecisions } from "./decision-review";
 import { decisionControl } from "./decisions";
 import { getHotSyncManager, hotSyncEnabled, stopHotSyncManagers } from "./hot-sync-manager";
@@ -3572,12 +3572,13 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const { profileName,secret } = await this.withProfileBody(body);
 			const profile = loadProfile(this.paths,profileName)!;
 			const {governorState} = loadEffectiveContinuityGovernorState(this.paths);
-			if (profile.memoryMode === "off" || governorState.paused || !governorState.memoryScope.includeHotMemory)
-				throw new Error("Decision memory is disabled for this profile");
 			if (typeof body.workspace !== "string" || !body.request || typeof body.request !== "object" || Array.isArray(body.request))
 				throw new Error("Expected a decision request and project");
 			const config = {stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName};
 			const request = body.request as Record<string,unknown>;
+			if (!(body.action === "lesson" && closesLessonAccess(request.action)) &&
+				(profile.memoryMode === "off" || governorState.paused || !governorState.memoryScope.includeHotMemory))
+				throw new Error("Decision memory is disabled for this profile");
 			if (body.action === "lesson") return lessonControl(config,body.workspace,request);
 			if (request.action === "check" || request.action === "dismiss") {
 				if (profile.memoryMode === "manual") return {skipped:"manual mode",findings:[]};

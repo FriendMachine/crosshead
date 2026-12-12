@@ -155,6 +155,9 @@ export const ensureQuickstartDaemon = async (input: {
 
 export const quickstartFromCli = async (argv: string[], paths: QuickstartCliPaths): Promise<string> => {
 	const { flags } = parseArgs(argv);
+	if (flags["source-excerpts"] !== undefined) {
+		throw new Error("Use --scope project or --scope all with --source-excerpts. Legacy setup cannot apply this choice.");
+	}
 	const home = typeof flags.home === "string" ? flags.home : undefined;
 	const profileName = typeof flags.profile === "string" ? flags.profile : "default";
 	const apiBase =
