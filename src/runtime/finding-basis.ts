@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { hashFile, sourceFilePath } from "./workspace-state";
+import { hashFile, sourceFilePath, readWorkspaceGitState } from "./workspace-state";
 
 // The installed package and the daemon protocol have different release numbers.
 export const installedVersion = (() => {
@@ -85,6 +85,12 @@ export function checkBasis(basis:FindingBasis|undefined, root:string|undefined, 
       else if (now!==f.sha256) return {state:"stale",note:"Evidence changed in "+f.path+". Check the finding again."};
     }
     if (!missing) return {state:"unchanged",note:"Referenced file hashes match. Check external assumptions."};
+  }
+  if (root && basis?.revision && !basis.files.length) {
+    const git = readWorkspaceGitState(root);
+    if (git?.head && git.head !== basis.revision) return {state:"stale",note:"Recorded for "+basis.revision.slice(0,12)+". The checkout differs. Verify the finding."};
+    if (git?.dirty) return {state:"unknown",note:"Uncommitted edits. Check the revision-bound finding again."};
+    if (git?.head === basis.revision) return {state:"unchanged",note:"Checkout matches the recorded revision. Check external assumptions."};
   }
   return {state:"unknown",note:kind==="failure" ? "Previous failure. Recheck the conditions before ruling this out." : "Current evidence unknown. Verify before relying on it."};
 }

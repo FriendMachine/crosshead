@@ -191,8 +191,9 @@ export function applicableDecisions(all: Decision[], host: string) {
 
 const brief = (s: string, n: number) => s.length > n ? s.slice(0,n-1)+"…" : s;
 export function decisionPointers(all: Decision[], host: string, prompt: string, paths: string[] = [], directory?: string): string[] {
-  return applicableDecisions(all,host).reverse().flatMap(({root,tips}) => {
-    if (![root,...tips].some(d => scopeMatches(d.scope,prompt,paths))) return [];
+  return applicableDecisions(all,host).reverse()
+    .filter(({root,tips})=>[root,...tips].some(d => scopeMatches(d.scope,prompt,paths)))
+    .slice(0,2).flatMap(({root,tips}) => {
     const latest = tips[0]!;
     const show = "crosshead decide show " + latest.id;
     if (tips.length > 1) return ["Disputed decision. Reconcile concurrent revisions before relying on either. " + show];
@@ -205,5 +206,5 @@ export function decisionPointers(all: Decision[], host: string, prompt: string, 
       "because "+brief(latest.because,110), latest.revisitIf && "Recheck if "+brief(latest.revisitIf,70),
       latest !== root && "Originally "+brief(root.choice,55)+" because "+brief(root.because,90),
       source && "Verify "+brief(source,55), brief(validity.note,130), show].filter(Boolean).join(" · ")];
-  }).slice(0,2);
+  });
 }
