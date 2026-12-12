@@ -176,7 +176,7 @@ export class HotSyncManager {
 			const portable = candidates[0]?.workspaceId;
 			const aliases = Object.entries(this.metadata.workspaces).filter(([, id]) => id === portable).map(([raw]) => raw);
 			// Unmapped remote projects are inspectable but cannot cross into another workspace.
-			return (aliases.length ? aliases : [portable ?? "unmapped"]).map(workspaceId => ({ scope: name, content: JSON.stringify({ workspaceId, continuityCheckpoints: candidates.map(c => ({ ...c, workspaceId })) }), integrity: "verified", sync: { pending: r.dirty, pendingCount: r.pendingCount, lastSuccessfulSyncAt: r.lastSyncedAt, error: r.error, discardedByReset: r.discardedByReset, conflicts: r.local.document.checkpoints.filter(c => c.conflictOf || hotSyncConflictIds(r.local.document).has(c.id)).length } }));
+			return (aliases.length ? aliases : [portable ?? "unmapped"]).map(workspaceId => ({ scope: name, content: JSON.stringify({ workspaceId, continuityCheckpoints: candidates.map(c => ({ ...c, workspaceId })) }), integrity: "verified", sync: { pending: r.pendingReset || r.pendingCount > 0, pendingCount: r.pendingCount, lastSuccessfulSyncAt: r.lastSyncedAt, error: r.error, discardedByReset: r.discardedByReset, conflicts: r.local.document.checkpoints.filter(c => c.conflictOf || hotSyncConflictIds(r.local.document).has(c.id)).length } }));
 		});
 		return scope === "all" ? { scope, scopes: entries } : entries[0] ?? { scope, content: "" };
 	}

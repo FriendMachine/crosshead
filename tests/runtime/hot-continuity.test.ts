@@ -19,6 +19,15 @@ const snapshot = (entries: HotContinuityCheckpoint[]) => ({ scope: "all", scopes
 }] });
 
 describe("hot continuity findings", () => {
+  it("keeps the current basis without assigning it to a later report on the same goal",()=>{
+    const old=checkpoint({evidence:{version:1,sources:[],coverage:"unavailable",omitted:0,
+      basis:{kind:"cli",client:"0.1.2",files:[],method:"help"}}});
+    const current=checkpoint({summary:"A different observation",turnId:"later",occurredAt:"2026-10-18T00:00:00Z"});
+    const first=(entries:HotContinuityCheckpoint[])=>selectHotCheckpoints(snapshot(entries),old.goal)[0]?.evidence?.basis;
+    expect(first([old])).toEqual(old.evidence?.basis);
+    expect(first([old,current])).toBeUndefined();
+    expect(first(updateHotCheckpoints([old],current))).toBeUndefined();
+  });
   it("preserves user-only requirements independently of an incomplete assistant response", () => {
     const stored = updateHotCheckpoints([], checkpoint({
       goal: "Investigate parcel batching. This is read-only; do not contact the carrier. Spending limit is $7. Never convert centimetres to inches.",

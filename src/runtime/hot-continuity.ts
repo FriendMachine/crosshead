@@ -144,7 +144,7 @@ export const updateHotCheckpoints = (
   }) : prior?.evidence ?? freshEvidence;
   // The newest capture's git state describes the tree this checkpoint now reflects.
   const workspace = freshEvidence?.workspace ?? prior?.evidence?.workspace;
-  const evidence = merged ? { ...merged, ...(workspace ? {workspace} : {}), ...(freshEvidence?.basis ? {basis:freshEvidence.basis} : {}) } : undefined;
+  const evidence = merged ? { ...merged, ...(workspace ? {workspace} : {}), basis: freshEvidence?.basis ?? (prior?.summary === next.summary ? prior.evidence?.basis : undefined) } : undefined;
   const entries = old.filter((entry) => !sameTurn(entry));
   entries.push(fitCheckpoint({ ...next, goal: next.goal.slice(0, HOT_REQUEST_LIMIT),
     ...(next.goalTruncated || next.goal.length > HOT_REQUEST_LIMIT ? { goalTruncated: true } : {}),
@@ -278,6 +278,8 @@ export const selectHotCheckpoints = (
       omitted: Math.max(...evidenceEntries.map(e => e.omitted)), sources: evidenceEntries.flatMap(e => e.sources),
       omittedSources: evidenceEntries.flatMap(e => e.omittedSources ?? []).reverse(),
       workspace: evidenceEntries.find(e => e.workspace)?.workspace,
+      // Earlier reports can supply excerpts, never the verification of this finding.
+      basis: latest.evidence?.basis,
     }) : undefined;
     const seen = new Set([latest.summary]);
     const earlierFindings = entries.slice(1).filter(entry => {

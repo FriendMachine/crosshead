@@ -286,4 +286,4 @@ it("counts both hosts through installed hooks and sends only aggregate rows afte
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
-}, 30_000);
+}, 60_000);

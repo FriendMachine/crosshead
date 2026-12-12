@@ -34,6 +34,12 @@ it.each(["codex","claude-code"])("advises once on a changed default for %s and r
   const exception:Decision={...replacement,action:"exception",host};
   expect(reviewPatch([decision,exception],host,diff)).toEqual([]);
   expect(reviewPatch([decision,exception],"other",diff)).toHaveLength(1);
+  const reaffirm:Decision={...decision,id:"c".repeat(24),parents:[decision.id],action:"reaffirm"};
+  const history=[decision,exception,reaffirm];
+  const enabling=patch("const sourceExcerpts = existing?.sourceExcerpts ?? true;","const sourceExcerpts = false;");
+  expect(reviewPatch(history,host,enabling)).toHaveLength(1);
+  expect(reviewPatch(history,"other",diff)).toHaveLength(1);
+  expect(reviewPatch([...history,{...exception,id:"d".repeat(24)}],host,enabling)).toEqual([]);
 });
 it("checks actual staged, unstaged and renamed files without emitting the diff or repeating the same advice",async()=>{
   const root=mkdtempSync(path.join(tmpdir(),"xhd-review-")); homes.push(root);

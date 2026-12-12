@@ -119,9 +119,12 @@ user-wide Crosshead hook commands for this runtime are listed in the preview
 when setup replaces them. The runtime skips old Crosshead plugin and hook
 registrations after scoped setup. Review and restart host sessions after a
 scope change. New Codex and Claude Code bindings capture source excerpts by
-default. Use `--source-excerpts off` to opt out. Repeating setup keeps each
-existing binding's choice unless you explicitly change it. Checkpoints can
-still contain prompts and summaries.
+default. Use `--scope project --source-excerpts off` to opt out for this
+project or `--scope all --source-excerpts off` for all projects. Repeating
+setup keeps each existing binding's choice. Moving to all projects carries
+forward any project opt-out for that host. Switching to manual commands also
+preserves opt-outs. Use `--source-excerpts on` to explicitly enable capture
+for the selected scope. Checkpoints can still contain prompts and summaries.
 
 Other hosts use `crosshead quickstart --adapter pi|omp|hermes|opencode|agy`.
 An autonomous agent without a coding host uses `--adapter none` and the plain

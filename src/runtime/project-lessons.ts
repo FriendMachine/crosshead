@@ -43,17 +43,26 @@ const slug = (value:unknown) => {
   return id;
 };
 
+const entryLimit = 512, byteLimit = 1024 * 1024;
+// Every grant, observation or approval needs at most one closing action.
+// Even a legacy log at both limits has room for those small signed entries.
+export const closesLessonAccess = (kind:unknown) =>
+  kind==="revoke" || kind==="leave" || kind==="withdraw" || kind==="retire";
+
 const cache = new Map<string,{hash:string;entries:Signed[]}>();
 function readLog(file:string, project:string) {
   if (!existsSync(file)) return [];
-  if (statSync(file).size>1024*1024) throw new Error("Oversized lesson log");
+  if (statSync(file).size>2*byteLimit) throw new Error("Oversized lesson log");
   const bytes=readFileSync(file,"utf8"), digest=hash(bytes);
   const cached=cache.get(file);
   if (cached?.hash===digest) return structuredClone(cached.entries);
   const entries:Signed[]=JSON.parse(bytes);
-  if (!Array.isArray(entries) || entries.length>512) throw new Error("Invalid lesson log");
-  let prev="";
-  for(const entry of entries) {
+  if (!Array.isArray(entries) || entries.length>2*entryLimit) throw new Error("Invalid lesson log");
+  let prev="", size=2;
+  for(const [index,entry] of entries.entries()) {
+    size+=Buffer.byteLength(JSON.stringify(entry))+(index ? 1 : 0);
+    if((index>=entryLimit || size>byteLimit) && !closesLessonAccess(entry.kind))
+      throw new Error("Invalid lesson log reserve");
     const {id,signature,...data}=entry;
     if(data.project!==project || data.prev!==prev || hash(data)!==id ||
        !schnorr.verify(signature,id,key(data.actor))) throw new Error("Could not verify lesson history");
@@ -82,7 +91,8 @@ export function lessonControl(config:HotSyncConfig,workspace:string,input:Input)
       throw new Error("Invalid signer");
     const signature=Buffer.from(schnorr.sign(id,decoded.data)).toString("hex");
     const body=JSON.stringify([...log,{...entry,id,signature}]);
-    if(log.length>=512 || Buffer.byteLength(body)>1024*1024) throw new Error("Lesson log is full");
+    const capacity=closesLessonAccess(kind) ? 2 : 1;
+    if(log.length>=capacity*entryLimit || Buffer.byteLength(body)>capacity*byteLimit) throw new Error("Lesson log is full");
     writeManagedFile(file,body,config.stateDir);
     return {saved:true,id,kind};
   }
@@ -118,6 +128,7 @@ export function lessonControl(config:HotSyncConfig,workspace:string,input:Input)
     requireOwner();
     const target=label(input.id);key(target);
     if(target===actor || (action==="grant" && grants.has(target))) throw new Error("Already enrolled");
+    if(action==="revoke" && !grants.has(target)) throw new Error("No active grant");
     return append(action,target);
   }
   if(action==="observe") {
@@ -140,7 +151,7 @@ export function lessonControl(config:HotSyncConfig,workspace:string,input:Input)
   }
   if(action==="withdraw") {
     const source=log.find(e=>e.id===input.id && e.kind==="observe" && e.actor===actor && current(e));
-    if(!source) throw new Error("Unknown observation");
+    if(!source || log.some(e=>e.kind==="withdraw" && e.actor===actor && e.target===source.id)) throw new Error("Unknown observation");
     return append("withdraw",source.id);
   }
   const observations = log.filter(e=>e.kind==="observe" && current(e) &&
@@ -200,7 +211,11 @@ export function lessonControl(config:HotSyncConfig,workspace:string,input:Input)
   const active=published.filter(e=>{
     const d=lesson(e);
     return d.audience.includes(actor) && log.indexOf(e)>=members.get(actor)!.since &&
-      proposals.some(p=>p.id===d.proposal) && d.citations.every(id=>observations.some(o=>o.id===id));
+      // Approval pins these sources. Additional support changes the proposal
+      // for the next review, but only unreviewed counterevidence suspends it.
+      hash(d.citations)===d.proposal && !log.some(x=>owner(x) && x.kind==="reject" && x.target===d.proposal) &&
+      d.citations.every(id=>observations.some(o=>o.id===id && evidence(o).problem===d.problem)) &&
+      !groups.get(d.problem)?.some(o=>evidence(o).outcome!=="fixed" && !d.citations.includes(o.id));
   });
   const verified=(e:Signed)=>lesson(e).citations.every(id=>{
     const source=observations.find(o=>o.id===id)!;
@@ -210,6 +225,7 @@ export function lessonControl(config:HotSyncConfig,workspace:string,input:Input)
   if(action==="accept") {
     const entry=active.find(e=>e.id===input.id);
     if(!entry || !verified(entry)) throw new Error("No accessible, current lesson");
+    if(accepted(entry)) return {saved:false,accepted:true};
     // Signing this exact content digest pins both the approved text and its sources.
     return append("accept",entry.id);
   }

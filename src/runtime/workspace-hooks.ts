@@ -31,7 +31,8 @@ export type WorkspaceHookBinding = {
 /** A directory whose hooks use another profile. The nearest enclosing override wins,
  * including inside nested repositories, and applies to every binding that fires there. */
 export type WorkspaceProfileOverride = { root: string; profile: string };
-type HookPolicy = { version: 1; scope: HookScope; bindings: WorkspaceHookBinding[]; overrides?: WorkspaceProfileOverride[] };
+type ExcerptOptOut = Pick<WorkspaceHookBinding, "host" | "root">;
+type HookPolicy = { excerptOptOuts?: ExcerptOptOut[]; version: 1; scope: HookScope; bindings: WorkspaceHookBinding[]; overrides?: WorkspaceProfileOverride[] };
 type Settings = Record<string, unknown>;
 type Edit = { file: string; root: string; before: string | null; after: string; executable?: boolean };
 const hosts: HookHost[] = ["codex", "claude-code"];
@@ -71,12 +72,16 @@ export const readWorkspaceHookPolicy = (paths: RuntimePaths): HookPolicy | null 
       (data.scope !== "project" && data.scope !== "all" && data.scope !== "manual") ||
       (data.scope === "manual" && data.bindings.length > 0) ||
       data.bindings.some((binding) => (binding.root === null) !== (data.scope === "all")) ||
+      (data.excerptOptOuts !== undefined && (!Array.isArray(data.excerptOptOuts) ||
+	!data.excerptOptOuts.every(entry => object(entry) && (entry.host === "codex" || entry.host === "claude-code") &&
+	  (entry.root === null || (typeof entry.root === "string" && path.isAbsolute(entry.root)))))) ||
       (data.overrides !== undefined && (!Array.isArray(data.overrides) || !data.overrides.every(isOverride) ||
         new Set(data.overrides.map((entry) => entry.root)).size !== data.overrides.length))) {
     throw new Error(`Invalid Crosshead workspace hook settings in ${file}. Run crosshead workspace repair --home ${shellQuote(paths.home)} to preserve the damaged file and pause automatic hooks.`);
   }
   const overrides = data.overrides as WorkspaceProfileOverride[] | undefined;
-  return { version: 1, scope: data.scope, bindings: data.bindings, ...(overrides?.length ? { overrides } : {}) };
+  const excerptOptOuts = data.excerptOptOuts as ExcerptOptOut[] | undefined;
+  return { version: 1, scope: data.scope, bindings: data.bindings, ...(excerptOptOuts?.length ? { excerptOptOuts } : {}), ...(overrides?.length ? { overrides } : {}) };
 };
 
 const contains = (root: string, directory: string): boolean => {
@@ -339,6 +344,12 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
     version: 1, scope: options.scope,
     bindings: previous?.scope === options.scope ? [...previous.bindings] : [],
   };
+  // Bindings disappear on scope changes and manual setup. Keep the privacy choice
+  // independently, including for hosts omitted from an intermediate setup.
+  let optOuts = [...(previous?.excerptOptOuts ?? [])];
+  for (const { host, root, sourceExcerpts } of previous?.bindings ?? []) {
+    if (!sourceExcerpts && !optOuts.some(o => o.host === host && o.root === root)) optOuts.push({ host, root });
+  }
   const overrides = [...(previous?.overrides ?? [])];
   if (options.override) {
     const root = directoryPath(options.override.directory);
@@ -383,7 +394,11 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
       const inheritLegacy = existing?.profile === target.profile && existing.legacyNpub === selectedProfile?.npub;
       const legacyUnscoped = (inheritLegacy ? existing?.legacyUnscoped : undefined) ?? (!previous && root !== null && Boolean(selectedProfile) &&
 	new Set(options.targets.filter((entry) => entry.profile === target.profile).map((entry) => workspaceProjectRoot(entry.directory))).size === 1);
-      const sourceExcerpts = target.sourceExcerpts ?? existing?.sourceExcerpts ?? taskEvidenceCaptureEnabled();
+      const optedOut = optOuts.some(o => o.host === host && (!root || !o.root || o.root === root));
+      const sourceExcerpts = target.sourceExcerpts ?? existing?.sourceExcerpts ?? (!optedOut && taskEvidenceCaptureEnabled());
+      if (target.sourceExcerpts === true) {
+	optOuts = optOuts.filter(o => o.host !== host || (root !== null && o.root !== root));
+      }
       if (existing?.profile === target.profile && existing.sourceExcerpts === sourceExcerpts &&
 	  existing.hostHome === resolvedHome && (existing.registration ?? "project") === registration) continue;
       policy.bindings = policy.bindings.filter((binding) => binding !== existing);
@@ -392,6 +407,9 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
     }
   }
 
+  // Active bindings already store their choice.
+  optOuts = optOuts.filter(o => !policy.bindings.some(b => b.host === o.host && b.root === o.root));
+  if (optOuts.length) policy.excerptOptOuts = optOuts;
   const projectRoots = [...new Set(policy.bindings.flatMap(binding => binding.root ? [canonicalPlannedPath(binding.root)] : []))];
   for (const binding of policy.bindings) {
     if (binding.registration !== "user" || !binding.root) continue;

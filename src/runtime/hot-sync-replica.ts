@@ -34,17 +34,21 @@ type RecordState = {
 	discardedByReset: number;
 };
 export type HotSyncInspection = RecordState & {
-	local: HotSyncEnvelope;
+	local: HotSyncEnvelope | { document: HotSyncDocument };
+	overflow: boolean;
 	dirty: boolean;
 	pendingCount: number;
 	oldestPendingAt: string | null;
 };
+const decisionOverflow = (document: HotSyncDocument) => isDecisionScope(document.scope) &&
+	(document.checkpoints.length > 64 || Buffer.byteLength(canonicalHotSync(document)) > 96 * 1024);
+
 /** Retention only affects the view and acknowledged base; pending records stay durable. */
 export function retainHotSync(document: HotSyncDocument, requiredIds: Set<string> = new Set()): HotSyncDocument {
 	if (isDecisionScope(document.scope)) {
 		// Never prune a parent or an incompatible revision. Overflow requires
 		// explicit handling, including when two devices fill the same partition.
-		if (document.checkpoints.length > 64 || Buffer.byteLength(canonicalHotSync(document)) > 96 * 1024)
+		if (decisionOverflow(document))
 			throw new Error("Decision history is full. Export and reset this scope before adding more.");
 		return document;
 	}
@@ -150,9 +154,16 @@ export class HotSyncReplica {
 		if (this.cached?.record === r && this.cached.inspection)
 			return structuredClone(this.cached.inspection);
 		let document = r.base.document;
-		for (const envelope of r.pending)
-			document = retainHotSync(appendCheckpoint(document, envelope.document.checkpoints[0]!));
-		const inspection = { ...r, local: signHotSync(document, this.config.nsec), dirty: r.pendingReset || r.pending.length > 0, pendingCount: r.pending.length, oldestPendingAt: r.pending[0]?.document.checkpoints[0]?.occurredAt ?? null };
+		for (const envelope of r.pending) {
+			document = appendCheckpoint(document, envelope.document.checkpoints[0]!);
+			if (!isDecisionScope(document.scope)) document = retainHotSync(document);
+		}
+		// The base and pending envelopes were verified separately. Their union
+		// may exceed even the wire limit. Keep it readable for export only.
+		const overflow = decisionOverflow(document);
+		const local = overflow ? { document } : signHotSync(document, this.config.nsec);
+		const inspection = { ...r, local, overflow, error: overflow ? "decision_history_full" : r.error,
+			dirty: r.pendingReset || (!overflow && r.pending.length > 0), pendingCount: r.pending.length, oldestPendingAt: r.pending[0]?.document.checkpoints[0]?.occurredAt ?? null };
 		if (this.cached?.record === r)
 			this.cached.inspection = inspection;
 		return structuredClone(inspection);
@@ -214,6 +225,8 @@ export class HotSyncReplica {
 				r = { ...r, base: remote.content ?? signHotSync({ ...this.empty(), epoch: remote.epoch }, c.nsec), revision: remote.revision };
 				this.save(r);
 			}
+			// Continue polling for a reset, but never upload a partial decision union.
+			if (isDecisionScope(c.scope) && this.inspect().overflow) return;
 			let merged = retainHotSync(remote.content?.document ?? { ...this.empty(), epoch: remote.epoch });
 			// One bounded batch per visit makes progress fair across active scopes.
 			const batch = r.pending.slice(0, 1);

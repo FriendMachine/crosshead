@@ -268,7 +268,8 @@ export abstract class HostRuntimeAdapterBase {
     // Compare saved git state with this tree only when a checkpoint carries some, and only once.
     let here: HotRenderWorkspace | undefined | null = null;
     const where = (): HotRenderWorkspace | undefined => {
-      if (here === null) here = workspaceRoot && selected.some(entry => entry.evidence?.workspace || entry.evidence?.sources.length)
+      if (here === null) here = workspaceRoot && selected.some(({ evidence }) => evidence?.workspace || evidence?.sources.length ||
+	evidence?.basis?.files.length || evidence?.basis?.revision)
         ? { root: workspaceRoot, git: readWorkspaceGitState(workspaceRoot) } : undefined;
       return here;
     };
