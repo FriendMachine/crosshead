@@ -47,6 +47,85 @@ const fixture = () => {
 };
 const profile = async (home: string, name: string) => setupRuntimeProfile({ home, profileName: name, apiBase: "http://127.0.0.1:0", ...generateRuntimeIdentity(), makeDefault: false });
 
+describe("workspace identity safeguards", () => {
+  it("requires an explicit directory choice and reports conflicting shell and hook profiles", async () => {
+    const f = fixture();
+    await profile(f.home, "default");
+    await profile(f.home, "crosshead");
+    f.cli("quickstart", "--scope", "all", "--adapter", "both", "--profile", "default", "--no-start");
+    f.cli("workspace", "profile", "set", "--profile=crosshead");
+    const file = path.join(f.home, "config", "workspace-hooks.json");
+    const before = readFileSync(file, "utf8");
+    for (const canonical of ["default", ""]) {
+      Object.assign(f.env, { CROSSHEAD_PROFILE: canonical, ONLYBOTS_PROFILE: "default" });
+      const result = f.run("workspace", "profile", "set");
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("--profile");
+      expect(readFileSync(file, "utf8")).toBe(before);
+    }
+    expect(JSON.parse(f.cli("status", "--json")).profile.name).toBe("default");
+    expect(f.cli("workspace", "check")).toContain("Profile mismatch");
+    for (const b of JSON.parse(f.cli("workspace", "check", "--json")).bindings) {
+      expect(b.profile).toBe("crosshead");
+      expect(b.profileWarning).toContain("shell selects default");
+    }
+    expect(f.cli("doctor")).toContain("Profile mismatch");
+    try {
+      f.cli("start", "--port", "0");
+      expect(f.invoke("codex", "UserPromptSubmit", { session_id: "one", prompt: "Continue" })).toContain("profile=crosshead");
+    } finally { await stopDetachedRuntimeDaemon(f.home); }
+    f.env.CROSSHEAD_PROFILE = "crosshead";
+    expect(f.cli("workspace", "check")).not.toContain("Profile mismatch");
+    f.cli("quickstart", "--scope", "all", "--adapter", "both", "--no-start");
+    expect(readFileSync(file, "utf8")).toBe(before);
+    f.cli("workspace", "profile", "set", "--profile", "default");
+    expect(f.hooks("codex").profile).toBe("default");
+  }, 20000);
+
+  it("stops guided setup when a concurrent explicit selection replaces the displayed profile", async () => {
+    const f = fixture();
+    for (const name of ["old", "new"]) await profile(f.home, name);
+    const setup = (name: string) => f.cli("quickstart", "--scope", "project", "--adapter", "codex", "--profile", name, "--no-start");
+    setup("old");
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.spyOn(Interface.prototype, "question").mockImplementation(async prompt => {
+      if (prompt.startsWith("Profile name")) setup("new");
+      return "";
+    });
+    const flags = { home: f.home, "workspace-root": f.project, "codex-home": f.codexHome, "no-start": true };
+    await expect(scopedQuickstartFromCli(flags, { cliScriptPath: cliFile, daemonScriptPath: daemonFile }, true))
+      .rejects.toThrow("saved host profile changed");
+    expect(f.hooks("codex").profile).toBe("new");
+  }, 15000);
+
+  it("keeps separate host profiles across repeat guided setup, onboarding and workspace add", async () => {
+    const f = fixture();
+    for (const name of ["team", "personal", "leftover"]) await profile(f.home, name);
+    f.cli("quickstart", "--scope", "project", "--adapter", "codex", "--profile", "team", "--source-excerpts", "off", "--no-start");
+    f.cli("workspace", "add", "--adapter", "claude-code", "--profile", "personal");
+    const file = path.join(f.home, "config", "workspace-hooks.json");
+    const before = readFileSync(file, "utf8");
+    f.cli("onboard", "--scope", "project", "--adapter", "both", "--no-start");
+    f.cli("workspace", "add", "--adapter", "both");
+    f.env.CROSSHEAD_PROFILE = "";
+    f.cli("quickstart", "--scope", "project", "--adapter", "both", "--no-start");
+    expect(readFileSync(file, "utf8")).toBe(before);
+
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.spyOn(Interface.prototype, "question").mockImplementation(async prompt => prompt.startsWith("Host (") ? "both" : "");
+    const flags = { home: f.home, "workspace-root": f.project, "codex-home": f.codexHome, "claude-home": f.claudeHome, "dry-run": true, json: true };
+    const preview = JSON.parse(await scopedQuickstartFromCli(flags, { cliScriptPath: cliFile, daemonScriptPath: daemonFile }, true));
+    expect(preview.newProfiles).toEqual([]);
+    expect(preview.bindings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ host: "codex", profile: "team", sourceExcerpts: false }),
+      expect.objectContaining({ host: "claude-code", profile: "personal" }),
+    ]));
+    f.cli("workspace", "add", "--adapter", "codex", "--profile", "personal");
+    expect(f.hooks("codex").profile).toBe("personal");
+    expect(f.hooks("codex").sourceExcerpts).toBe(false);
+  }, 20000);
+});
+
 describe("legacy onboarding upgrades", () => {
   it("retains flat checkpoints through scoped startup/search/update and fully uninstalls adapters", async () => {
     const f = fixture();

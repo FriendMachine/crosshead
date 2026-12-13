@@ -75,7 +75,15 @@ crosshead workspace profile clear --workspace-root ~/work/client
 ```
 
 Commands such as `crosshead memory hot` run in that tree use the same profile
-unless you pass `--profile` or set `CROSSHEAD_PROFILE`.
+unless you pass `--profile` or set `CROSSHEAD_PROFILE`. Run
+`crosshead workspace check` or `crosshead doctor` inside the project to see when the shell selects a
+different profile from the automatic hooks. Use `workspace profile set` with
+an explicit `--profile` to change that directory's saved choice.
+
+Repeating scoped setup or `workspace add` keeps each host's existing profile
+unless you explicitly choose another. A new binding in the current project can
+use the shell profile. Setting up all projects never copies a project shell
+profile to every directory. Preview changes with `--dry-run`.
 
 To manage agents from the Crosshead console, link them to your account with one
 approval:

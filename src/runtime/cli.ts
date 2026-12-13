@@ -118,7 +118,13 @@ export const runOnlyBotsCtlCli = async (
 	const memoryArgs = command === "memory" ? parseArgs(rest) : null;
 	const delegatedSearch = memoryArgs?.positionals[0] === "search-workspace";
 	const allUsageProfiles = command === "usage" && parseArgs(rest).flags["all-profiles"] === true;
-	const profile = delegatedSearch || allUsageProfiles ? undefined : resolveCrossheadProfile() ?? (command && !setupCommands.has(command)
+	// A shell preference selects an identity for a command. Never turn it into
+	// an explicit request to replace a saved workspace or host identity.
+	const onboarding = command === "quickstart" || command === "onboard";
+	const guided = onboarding && shouldGuideQuickstart(rest, Boolean(process.stdin.isTTY && process.stderr.isTTY));
+	const scoped = onboarding && (guided || parseArgs(rest).flags.scope !== undefined);
+	const workspaceSetup = command === "workspace" && parseArgs(rest).positionals[0] !== "link";
+	const profile = delegatedSearch || allUsageProfiles || scoped || workspaceSetup ? undefined : resolveCrossheadProfile() ?? (command && !setupCommands.has(command)
 		? workspaceProfileForDirectory(homeFlag(rest), process.cwd()) ?? undefined : undefined);
 	if (profile && command && profileCommands.has(command) &&
 		!rest.some((arg) => arg === "--profile" || arg.startsWith("--profile="))) {
@@ -268,8 +274,6 @@ export const runOnlyBotsCtlCli = async (
 		case "quickstart":
 		case "onboard": {
 			const { flags } = parseArgs(rest);
-			const guided = shouldGuideQuickstart(argv.slice(1), Boolean(process.stdin.isTTY && process.stderr.isTTY));
-			const scoped = guided || flags.scope !== undefined;
 			const scripts = {
 				cliScriptPath,
 				daemonScriptPath,
