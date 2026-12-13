@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { captureScope } from "../../src/runtime/dream-capture";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -43,7 +44,7 @@ const harness = (runtime = "codex", coldSync = false) => {
 	managers.push(lifecycle);
 	const sync = getHotSyncManager({ stateDir, origin: profile.apiBase, npub, nsec, profileName: "default" });
 	const client = { readHotMemory: async () => sync.read(), emitEvent: (event: Parameters<RuntimeLifecycleManager['handleEvent']>[0]) => lifecycle.handleEvent({ ...event, eventId: event.eventId ?? randomUUID() }), status: async () => ({ profile }) } as unknown as LocalRuntimeClient;
-	return { stateDir, lifecycle, sync, adapter: new Adapter(client, runtime), fetcher, release };
+	return { stateDir, lifecycle, sync, profile, adapter: new Adapter(client, runtime), fetcher, release };
 };
 afterEach(async () => {
 	for (const release of releases.splice(0)) release();
@@ -69,10 +70,28 @@ describe("real adapter local hot-memory path", () => {
 		expect(continued.contextText).toContain("Fsync the queue before acknowledging capture.");
 		expect(h.fetcher).not.toHaveBeenCalled();
 	});
+	it("holds unbound pre-upgrade archives on disk and never sends them to a replacement profile", async () => {
+		const h = harness("codex", true);
+		const archive = vi.spyOn(HostedOnlyBotsClient.prototype, "ingestColdMemory");
+		const now = new Date().toISOString();
+		const item = { id: "legacy", kind: "cold_batch", profileName: "default", eventId: "legacy", availableAt: now, attempts: 1,
+			payload: { items: [{ role: "assistant", content: "Previous owner", timestamp: now }] } };
+		const queue = path.join(h.stateDir, "queue.json");
+		for (let replay = 0; replay < 2; replay++) {
+			writeFileSync(queue, JSON.stringify({ items: [item], processedEventIds: [] }));
+			await h.lifecycle.flushDueItems();
+			expect(JSON.parse(readFileSync(queue, "utf8")).items).toHaveLength(0);
+		}
+		expect(archive).not.toHaveBeenCalled();
+		const held = readdirSync(h.stateDir).filter(name => name.startsWith("held-cold-"));
+		expect(held).toHaveLength(1);
+		expect(JSON.parse(readFileSync(path.join(h.stateDir, held[0]), "utf8"))).toEqual(item);
+	});
 	it("does not hold the lifecycle lock during a previously due archive upload", async () => {
 		const h = harness();
+		h.profile.features.coldSync = true;
 		const now = new Date().toISOString();
-		const item = { id: "old-archive", key: "cold:default:session", kind: "cold_batch", profileName: "default", eventId: "old", sessionId: "session", workspaceId: "repo:/fixture-project", createdAt: now, availableAt: now, attempts: 0, payload: { items: [{ kind: "note", content: "old archive fixture" }] } };
+		const item = { id: "old-archive", identityScope: captureScope(h.profile, "repo:/fixture-project"), key: "cold:default:session", kind: "cold_batch", profileName: "default", eventId: "old", sessionId: "session", workspaceId: "repo:/fixture-project", createdAt: now, availableAt: now, attempts: 0, payload: { items: [{ kind: "note", content: "old archive fixture" }] } };
 		writeFileSync(path.join(h.stateDir, "queue.json"), JSON.stringify({ items: [item], processedEventIds: [] }));
 		const flushing = h.lifecycle.flushDueItems();
 		try {
@@ -150,6 +169,7 @@ describe("real adapter local hot-memory path", () => {
 	});
 	it("continues hot sync while an archive upload remains blocked", async () => {
 		const h = harness();
+		h.profile.features.coldSync = true;
 		vi.spyOn(HostedOnlyBotsClient.prototype, "hotSyncCapabilities").mockResolvedValue({ enabled: true, version: 2 });
 		vi.spyOn(HostedOnlyBotsClient.prototype, "listHotSync").mockResolvedValue({ scopes: [], next_cursor: null });
 		vi.spyOn(HostedOnlyBotsClient.prototype, "readHotMemory").mockResolvedValue({ scopes: [] });
@@ -158,7 +178,7 @@ describe("real adapter local hot-memory path", () => {
 		let release!: () => void;
 		const archive = vi.spyOn(HostedOnlyBotsClient.prototype, "ingestColdMemory").mockImplementation(() => new Promise(resolve => { release = () => resolve({}); }));
 		const now = new Date().toISOString();
-		writeFileSync(path.join(h.stateDir, "queue.json"), JSON.stringify({ items: [{ id: "archive", kind: "cold_batch", profileName: "default", eventId: "archive", availableAt: now, attempts: 0, payload: { items: [{ role: "assistant", content: "Archive", timestamp: now }] } }], processedEventIds: [] }));
+		writeFileSync(path.join(h.stateDir, "queue.json"), JSON.stringify({ items: [{ id: "archive", identityScope: captureScope(h.profile, ""), kind: "cold_batch", profileName: "default", eventId: "archive", availableAt: now, attempts: 0, payload: { items: [{ role: "assistant", content: "Archive", timestamp: now }] } }], processedEventIds: [] }));
 		h.lifecycle.start();
 		try {
 			await vi.waitFor(() => expect(archive).toHaveBeenCalledOnce());

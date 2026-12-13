@@ -92,6 +92,7 @@ export type ContinuityGovernorMergeSemantics = {
 };
 
 export type ContinuityGovernorState = {
+  invalidConfiguration?: boolean;
   paused: boolean;
   pauseReasons: string[];
   memoryScope: ContinuityGovernorMemoryScope;

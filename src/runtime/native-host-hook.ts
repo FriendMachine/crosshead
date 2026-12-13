@@ -2,7 +2,9 @@ import path from "path";
 import { parseArgs } from "./adapter-utils";
 import { ensureHookRuntime } from "./hook-runtime";
 import { recordHostActivity } from "./runtime-idle-update";
-import { resolveRuntimePaths } from "./runtime-persistence";
+import { captureScope } from "./dream-capture";
+import { hookTurnOwner } from "./hook-turn-owner";
+import { loadProfile, resolveRuntimePaths } from "./runtime-persistence";
 import { LocalRuntimeClient } from "./local-client";
 import { loadNativeHostConfig, NativeHostRuntimeAdapter, type NativeHost, type NativeHostConfig } from "./native-host-adapter";
 
@@ -13,15 +15,33 @@ export const dispatchNativeHostEvent = async (config: NativeHostConfig, event: N
   if (!input || typeof input.workspaceRoot !== "string" || !path.isAbsolute(input.workspaceRoot) ||
     !input.sessionId || typeof input.sessionId !== "string" || input.sessionId.length > 512 ||
     !input.turnId || typeof input.turnId !== "string" || input.turnId.length > 512 || typeof input.prompt !== "string") throw new Error("Invalid host event");
-  recordHostActivity(resolveRuntimePaths(config.runtimeHome));
+  const paths = resolveRuntimePaths(config.runtimeHome);
+  recordHostActivity(paths);
+  // Antigravity tracks ownership in its conversation state. OpenCode and
+  // Hermes reload the installed config on every event, even mid-turn.
+  const owner = config.name === "agy" ? null : hookTurnOwner(paths, config.name, input.sessionId, input.turnId);
+  if (event === "prepare") owner?.clear();
   await ensureHookRuntime(config.runtimeHome);
   const profileName = config.name === "agy" ? input.profileName ?? config.profileName : config.profileName;
   const status = await new LocalRuntimeClient({ home: config.runtimeHome, timeoutMs: 5_000 }).status(profileName);
   const mode = status.profile?.memoryMode;
-  if ((event === "prepare" && mode === "off") || (config.name === "agy" && mode !== "auto" && mode !== "assist")) return { ok: true, contextText: "", packId: null };
+  // A disabled or superseded turn is a terminal skip. Only transport
+  // failures should keep OpenCode's delivery pending for the next idle event.
+  if (mode === "off" || (config.name === "agy" && mode !== "auto" && mode !== "assist")) {
+    owner?.clear();
+    return { ok: true, skipped: true, contextText: "", packId: null };
+  }
   const adapter = new NativeHostRuntimeAdapter(config);
   const base = { workspaceRoot: path.resolve(input.workspaceRoot), sessionId: input.sessionId, turnId: input.turnId, profileName };
-  if (event === "prepare") return { ok: true, ...await adapter.prepareTurn({ ...base, prompt: input.prompt.slice(0, 8192) }) };
+  const profile = loadProfile(paths, profileName);
+  if (!profile || profile.name !== profileName) throw new Error("Host profile is unavailable");
+  const scope = captureScope(profile, base.workspaceRoot);
+  if (event === "prepare") {
+    const prepared = await adapter.prepareTurn({ ...base, prompt: input.prompt.slice(0, 8192) });
+    owner?.begin(scope, input.turnId);
+    return { ok: true, ...prepared };
+  }
+  if (owner && !owner.matches(scope, input.turnId)) return { ok: true, skipped: true };
   if (event === "compact-started" || event === "compact-completed") {
     await (event === "compact-started" ? adapter.compactStarted({ ...base, summary: "Host context compaction started" }) : adapter.compactCompleted({ ...base, summary: "Host context compaction completed" }));
   } else {
@@ -35,6 +55,9 @@ export const dispatchNativeHostEvent = async (config: NativeHostConfig, event: N
       });
     } else if (event === "failed") await adapter.failTurn(request);
     else throw new Error("Unknown host event");
+    // Hermes can report a failed API call before a successful post_llm_call
+    // for this turn. Retain the hash so only its original owner can recover.
+    if (event !== "failed" || config.name !== "hermes") owner?.clear();
   }
   return { ok: true };
 };

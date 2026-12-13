@@ -1,3 +1,7 @@
+import { shellQuote } from "../adapter-utils";
+import { dreamCaptureDecision, setDreamCapture } from "../dream-capture";
+import { loadProfile, loadRuntimeConfig, resolveRuntimePaths } from "../runtime-persistence";
+import { loadEffectiveContinuityGovernorState } from "../runtime-status";
 import { archiveRecallHost } from "../archive-recall";
 import { workspaceProfileForDirectory } from "../workspace-hooks";
 import { workspaceDirectoryPath } from "../workspace-identity";
@@ -11,9 +15,13 @@ export const contextFromCli = async (argv: string[]): Promise<string> => {
 	const daemon = new OnlyBotsLocalRuntimeDaemon(home);
 	const profileName = typeof flags.profile === "string" ? flags.profile : undefined;
 
-	if (subcommand === "recall") {
+	const dreamCapture = subcommand === "dreams" && positionals[1] === "capture";
+	if (subcommand === "recall" || dreamCapture) {
 		const explicitRoot = typeof flags["workspace-root"] === "string" ? flags["workspace-root"] : undefined;
 		const directory = explicitRoot ?? process.cwd();
+		if (dreamCapture && (flags["workspace-root"] === true || flags.profile === true || flags.home === true))
+			throw new Error("Provide a value for each workspace, profile and home option.");
+		if (dreamCapture && flags.host !== undefined) throw new Error("Dream capture applies to all hosts in this workspace. Remove --host.");
 		const runtimeHost = archiveRecallHost(flags.host);
 		if (flags.host !== undefined && !runtimeHost) throw new Error("Unknown archive host");
 		const bindings = (["codex", "claude-code"] as const)
@@ -21,11 +29,41 @@ export const contextFromCli = async (argv: string[]): Promise<string> => {
 			.map(host => scopedHandoffBinding(home, host, directory, undefined, undefined))
 			.filter(binding => binding !== null);
 		if (!profileName && new Set(bindings.map(binding => binding.profileName)).size > 1) {
-			throw new Error("This project uses different Crosshead profiles. Select the archive profile with --profile.");
+			throw new Error("This project uses different Crosshead profiles. Select the profile with --profile.");
 		}
 		const binding = bindings.find(binding => !profileName || binding.profileName === profileName);
-		const workspaceId = `repo:${binding?.root ?? (explicitRoot ? workspaceDirectoryPath(explicitRoot) : importWorkspaceRoot(directory))}`;
+		const captureRoot = dreamCapture && !binding ? bindings[0]?.root : undefined;
+		const workspaceRoot = binding?.root ?? captureRoot ?? (explicitRoot ? workspaceDirectoryPath(explicitRoot) : importWorkspaceRoot(directory));
+		const workspaceId = `repo:${workspaceRoot}`;
 		const archiveProfile = profileName ?? binding?.profileName ?? workspaceProfileForDirectory(home, directory) ?? undefined;
+		if (dreamCapture) {
+			const action = positionals[2] ?? "status";
+			const mismatched = bindings.length > 0 && !binding;
+			if (mismatched && action === "enable") throw new Error("This workspace is bound to a different profile.");
+			const paths = resolveRuntimePaths(home);
+			const name = archiveProfile ?? loadRuntimeConfig(paths).defaultProfile;
+			const profile = name && loadProfile(paths, name);
+			if (!profile) throw new Error("No runtime profile is configured");
+			const terms = [
+				"All hosts in this workspace on this machine can send up to 512 characters of your prompt or goal and 2,000 characters of the assistant reply or summary per turn.",
+				"These may contain code. Hosted reflection can write memory and schedule dreams for review. Cold ingest currently costs one credit per started KiB.",
+				"This approval excludes transcripts and source excerpts. Disabling cancels unsent dream evidence, leaves separate archive permissions unchanged and cannot recall requests already sent.",
+			].join(" ");
+			if (action !== "enable" && action !== "disable" && action !== "status")
+				throw new Error("Use context dreams capture status, enable --confirm-paid or disable");
+			if (action === "enable" && flags["confirm-paid"] !== true) throw new Error(terms + " Use enable --confirm-paid to approve.");
+			const { governorState } = loadEffectiveContinuityGovernorState(paths);
+			if (action !== "status") {
+				setDreamCapture(paths.state, profile, workspaceId, governorState, action === "enable");
+			}
+			const { grant, reason, canEnable } = dreamCaptureDecision(paths.state, profile, workspaceId, governorState);
+			const nextAction = grant ? "disable" : canEnable && !mismatched ? "enable --confirm-paid" : null;
+			const nextCommand = nextAction && [
+				"crosshead context dreams capture", nextAction, "--profile", shellQuote(profile.name),
+				"--workspace-root", shellQuote(workspaceRoot), ...(home ? ["--home", shellQuote(paths.home)] : []),
+			].join(" ");
+			return JSON.stringify({ profile: name, workspaceId, memoryMode: profile.memoryMode, enabled: !!grant, reason, terms, nextCommand }, null, 2);
+		}
 		const action = positionals[1];
 		let result: Record<string, unknown>;
 		if (action === "preview" && typeof flags.goal === "string") {
@@ -196,7 +234,7 @@ export const contextFromCli = async (argv: string[]): Promise<string> => {
 			return flags.json || flags.debug ? JSON.stringify(result, null, 2) : formatDreamReviewResult(result);
 		}
 
-		throw new Error("context dreams requires: inspect, run, review");
+		throw new Error("context dreams requires capture, inspect, run or review");
 	}
 
 	if (subcommand === "obligations") {

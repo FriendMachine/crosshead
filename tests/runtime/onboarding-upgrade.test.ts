@@ -12,7 +12,7 @@ import { installCodexAdapter, loadCodexAdapterConfig } from "../../src/runtime/c
 import { installClaudeCodeAdapter } from "../../src/runtime/claude-code-adapter";
 import { generateRuntimeIdentity, installRuntimeCore, reapplyManagedRuntimeRelease, setupRuntimeProfile, stopDetachedRuntimeDaemon, updateRuntimeAdapterVersion } from "../../src/runtime/local-runtime";
 import { readDaemonOwnershipState } from "../../src/runtime/daemon-ownership";
-import { resolveRuntimePaths } from "../../src/runtime/runtime-persistence";
+import { loadProfile, resolveRuntimePaths, saveProfile } from "../../src/runtime/runtime-persistence";
 import { readLocalHotMemory, writeLocalHotMemory } from "../../src/runtime/local-hot-memory";
 import { inspectWorkspaceHooks, refreshWorkspaceHooks, workspaceBindingStatus } from "../../src/runtime/workspace-hooks";
 import { filterHotMemorySnapshotForWorkspace } from "../../src/runtime/host-adapter-base";
@@ -48,6 +48,88 @@ const fixture = () => {
 const profile = async (home: string, name: string) => setupRuntimeProfile({ home, profileName: name, apiBase: "http://127.0.0.1:0", ...generateRuntimeIdentity(), makeDefault: false });
 
 describe("workspace identity safeguards", () => {
+  it("enrolls the exact workspace used by the installed Codex hook for paid dream capture", async () => {
+    const f = fixture();
+    const paths = resolveRuntimePaths(f.home);
+    const nested = path.join(f.project, "src");
+    mkdirSync(nested);
+    await profile(f.home, "work");
+    f.cli("quickstart", "--scope", "project", "--adapter", "codex", "--profile", "work", "--source-excerpts", "off", "--no-start");
+    // The hosted client can queue work offline. Never contact a real account.
+    saveProfile(paths, { ...loadProfile(paths, "work")!, apiBase: "http://127.0.0.1:9" });
+    const capture = (...args: string[]) => f.cli("context", "dreams", "capture", ...args, "--workspace-root", nested, "--profile", "work");
+    try {
+      f.cli("start", "--profile", "work", "--port", "0");
+      const status = JSON.parse(capture("status"));
+      expect(status.nextCommand).toContain("enable --confirm-paid --profile 'work'");
+      const enrollment = JSON.parse(capture("enable", "--confirm-paid"));
+      expect(JSON.parse(f.cli("context", "dreams", "capture", "status", "--workspace-root", nested)))
+	.toMatchObject({ profile: "work", enabled: true });
+      expect(enrollment).toMatchObject({ enabled: true, workspaceId: "repo:" + f.project });
+      const turn = { session_id: "one", turn_id: "turn-1" };
+      f.invoke("codex", "UserPromptSubmit", { ...turn, prompt: "Inspect the queue" });
+      f.invoke("codex", "UserPromptSubmit", { session_id: "two", turn_id: "turn-2", prompt: "Check data freshness" });
+      f.invoke("codex", "Stop", { session_id: "one", last_assistant_message: "The queue orders entries by their receipt ID." });
+      f.invoke("codex", "Stop", { session_id: "one", last_assistant_message: "Duplicate stop." });
+      f.invoke("codex", "Stop", { session_id: "two", last_assistant_message: "The partition is current." });
+      const queue = JSON.parse(readFileSync(path.join(paths.state, "queue.json"), "utf8"));
+      expect(queue.items).toHaveLength(2);
+      expect(JSON.parse(queue.items[1].payload.items[0].content)).toMatchObject({
+	goal: "Check data freshness", summary: "The partition is current.", transcript: [],
+      });
+      expect(queue.items[0]).toMatchObject({ kind: "cold_batch", workspaceId: enrollment.workspaceId, profileName: "work" });
+      expect(queue.items[0].payload.items).toHaveLength(1);
+      expect(JSON.parse(queue.items[0].payload.items[0].content)).toMatchObject({
+	goal: "Inspect the queue", summary: "The queue orders entries by their receipt ID.", transcript: [],
+      });
+      await profile(f.home, "other");
+      f.cli("workspace", "profile", "set", "--profile", "other");
+      expect(f.hooks("codex").profile).toBe("other");
+      expect(JSON.parse(capture("disable")).enabled).toBe(false);
+      const mismatched = f.run("context", "dreams", "capture", "enable", "--confirm-paid", "--profile", "work");
+      expect(mismatched.status).toBe(1);
+      expect(mismatched.stderr).toContain("different profile");
+    } finally { if (readDaemonOwnershipState(paths)) await stopDetachedRuntimeDaemon(f.home); }
+  }, 30000);
+
+  it("isolates in-flight turns when a workspace changes profiles in either host", async () => {
+    const f = fixture();
+    const paths = resolveRuntimePaths(f.home);
+    for (const name of ["first", "second"]) {
+      await profile(f.home, name);
+      saveProfile(paths, { ...loadProfile(paths, name)!, apiBase: "http://127.0.0.1:9", memoryMode: "auto" });
+    }
+    const hosts = ["codex", "claude-code"] as const;
+    f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "first", "--no-start");
+    try {
+      f.cli("start", "--profile", "first", "--port", "0");
+      const session = { session_id: "switch" };
+      for (const host of hosts) f.invoke(host, "UserPromptSubmit", { ...session, prompt: "private question" });
+      f.cli("workspace", "profile", "set", "--profile", "second");
+      for (const host of hosts) {
+	expect(f.hooks(host).profile).toBe("second");
+	f.invoke(host, "Stop", { ...session, last_assistant_message: "private response" });
+	f.invoke(host, "UserPromptSubmit", { ...session, prompt: "private question in second" });
+      }
+      f.cli("workspace", "profile", "set", "--profile", "first");
+      for (const host of hosts) {
+	f.invoke(host, "Stop", { ...session, last_assistant_message: "private response from second" });
+      }
+      f.cli("workspace", "profile", "set", "--profile", "second");
+      for (const host of hosts) {
+	f.invoke(host, "UserPromptSubmit", { session_id: host, prompt: "new question" });
+	f.invoke(host, "Stop", { session_id: host, last_assistant_message: "new response" });
+      }
+      const queue = JSON.parse(readFileSync(path.join(paths.state, "queue.json"), "utf8"));
+      expect(JSON.stringify(queue)).not.toMatch(/private (question|response)/);
+      expect(queue.items).toHaveLength(2);
+      for (const item of queue.items) {
+	expect(item).toMatchObject({ kind: "cold_batch", profileName: "second" });
+	expect(JSON.parse(item.payload.items[0].content)).toMatchObject({ goal: "new question", summary: "new response" });
+      }
+    } finally { if (readDaemonOwnershipState(paths)) await stopDetachedRuntimeDaemon(f.home); }
+  }, 30000);
+
   it("requires an explicit directory choice and reports conflicting shell and hook profiles", async () => {
     const f = fixture();
     await profile(f.home, "default");

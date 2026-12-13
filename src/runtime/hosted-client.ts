@@ -424,6 +424,7 @@ export class HostedOnlyBotsClient {
       npub: string;
       nsec: string;
       session?: HostedSession | null;
+      beforeColdIngest?: () => void;
     }
   ) {
     const normalized = normalizeApiBase(config.apiBase);
@@ -705,6 +706,12 @@ export class HostedOnlyBotsClient {
       auth: true,
     });
     return response.data;
+  }
+
+  async team(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const signal = AbortSignal.timeout(15_000);
+    await this.ensureSession(signal);
+    return (await this.request<Record<string, unknown>>("/team", { method: "POST", auth: true, body, signal })).data;
   }
 
   /** Attaches this agent to an organization with a join code from the Crosshead console. */
@@ -1450,6 +1457,7 @@ export class HostedOnlyBotsClient {
 
   async ingestColdMemory(items: Record<string, unknown>[], idempotencyKey?: string): Promise<Record<string, unknown>> {
     await this.ensureSession();
+    this.config.beforeColdIngest?.();
     const body = { items };
     const response = await this.request<Record<string, unknown>>("/memory/cold/ingest", {
       method: "POST",

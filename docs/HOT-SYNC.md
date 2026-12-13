@@ -47,6 +47,60 @@ scopes. It honors rate-limit Retry-After, retries with bounded exponential
 backoff and jitter, and stops scheduling while continuity is paused. Shutdown
 waits for in-flight work before releasing the runtime-home ownership lock.
 
+## Scheduled dreaming
+
+After an upgrade, an old pending cold batch that only recorded a profile name
+has no verifiable recipient. When due, the runtime saves it privately under
+`state/held-cold-<hash>.json` in the runtime home and records the filename
+in the action log. It does not upload or automatically replay that file.
+Review it locally before deciding whether to keep it. Codex and Claude Code
+also ignore unmatched stops, including turns crossing an identity change.
+
+Use `crosshead context dreams capture status` in the project to check whether
+new turns can supply evidence. The result shows the selected profile,
+workspace, current reason and next command. Add `--profile <name>` when hosts
+use different profiles. The command checks local settings without contacting
+the service. To inspect the hosted reflection backlog, last run, skip reasons
+and dream schedule, use `crosshead context continuity --profile <name>`.
+
+Hot sync alone supplies no evidence to the scheduler. In `assist`, approve
+**paid cold ingest** for future turns in this workspace with
+`crosshead context dreams capture enable --confirm-paid`. Approval applies
+across hosts using the same runtime home, workspace path, profile, identity
+and service. An integration can also approve a single lifecycle event with
+`allowColdSync: true`, which separately authorizes transcript archiving.
+Approving archive recall does not enable dream capture.
+
+In `auto`, eligible turns include the same evidence with existing paid cold
+batches by default. Cold ingest currently costs one credit per started KiB
+of serialized items. The extra evidence can increase that cost. Use
+`crosshead billing status` to check available credits.
+
+- Each completed or failed turn can contribute up to 512 characters of its
+  goal (often your prompt) and 2,000 of its summary (often the assistant's
+  final reply), plus the outcome and identifiers. These texts can contain code
+  or secrets. Known credentials are filtered, with no guarantee of complete
+  removal. Dream capture alone excludes transcript items, tool results and
+  source excerpts. The ordinary archive policy still applies independently.
+- A local turn keeps its null context pack ID. The outcome uses a stable
+  `runtime-turn:` reference for scheduled reflection when no live pack was
+  delivered. Session stop, repeated callbacks and mid-turn tool captures
+  supply no additional outcomes. The daemon does not scan earlier turns or
+  request a paid hosted context pack for this.
+- The hosted worker can use a model to extract durable memory, update
+  continuity and schedule dreams. It applies signal, interval, budget and
+  review-backlog limits across the hosted identity. A completed run can
+  produce no proposals. Review pending proposals with
+  `crosshead context dreams inspect --status pending`.
+- `crosshead context dreams capture disable` stops this workspace's future
+  dream capture and cancels queued evidence on the next flush. It cannot
+  withdraw an in-flight request, delete hosted memory or cancel work already
+  scheduled. It leaves separate archive permissions unchanged.
+- Off, manual, local-only profiles, paused continuity, disabled cold sync
+  and restrictive policy or budget settings can prevent capture. Check
+  `crosshead events` for skips or failed uploads. A pause holds queued work
+  until resumed. These controls apply to the default hot-sync path.
+
 ## Verified archive recall
 
 From the workspace, preview the complete saved task and verify its requirements

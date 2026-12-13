@@ -213,6 +213,15 @@ describe("native transcript capture", () => {
 	'{"partial":',
       ].join("\n"));
       expect(readLastAssistantMessage(file, "ours")).toBe("Exact limit is 37 parcels.");
+      const since = "2026-12-01T00:00:00.000Z";
+      expect(readLastAssistantMessage(file, "ours", since)).toBeNull();
+      const answer = JSON.stringify({ message, timestamp: since });
+      writeFileSync(file, answer);
+      expect(readLastAssistantMessage(file, "ours", since)).toBe("Exact limit is 37 parcels.");
+      expect(readLastAssistantMessage(file, "ours", "2026-12-02T00:00:00.000Z")).toBeNull();
+      const next = runtime === "claude" ? { type: "user", message: { role: "user" } } : { payload: { type: "user_message" } };
+      writeFileSync(file, answer + "\n" + JSON.stringify(next));
+      expect(readLastAssistantMessage(file, "ours", since)).toBeNull();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

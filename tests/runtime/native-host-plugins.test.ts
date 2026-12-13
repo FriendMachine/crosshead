@@ -1,15 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "fs";
 import * as adapterUtils from "../../src/runtime/adapter-utils";
 import { execFileSync } from "child_process";
 import os from "os";
 import path from "path";
 import { createOpenCodePlugin } from "../../src/runtime/opencode-plugin";
 import { installNativeHostAdapter, loadNativeHostConfig, nativeHostFiles, NativeHostRuntimeAdapter, uninstallNativeHostAdapter, type NativeHostConfig } from "../../src/runtime/native-host-adapter";
-import type { LocalRuntimeClient } from "../../src/runtime/local-client";
+import * as hookRuntime from "../../src/runtime/hook-runtime";
+import { LocalRuntimeClient } from "../../src/runtime/local-client";
 import { renderHermesPlugin } from "../../src/runtime/hermes-plugin";
-import { NATIVE_HOST_WARNING } from "../../src/runtime/native-host-hook";
-import { updateRuntimeAdapterVersion, rollbackRuntimeAdapterVersion } from "../../src/runtime/local-runtime";
+import { dispatchNativeHostEvent, NATIVE_HOST_WARNING } from "../../src/runtime/native-host-hook";
+import { generateRuntimeIdentity, setupRuntimeProfile, updateRuntimeAdapterVersion, rollbackRuntimeAdapterVersion } from "../../src/runtime/local-runtime";
 import { RUNTIME_ADAPTER_NAMES, listAdapterRecords, resolveRuntimePaths } from "../../src/runtime/runtime-persistence";
 
 const roots: string[] = [];
@@ -28,6 +29,52 @@ const fixture = async () => {
 const idle = (id = "session-1") => ({ event: { type: "session.idle", properties: { sessionID: id } } });
 
 describe("native host installation", () => {
+  it("cleans up stale turn hashes without touching current turns or unrelated files", async () => {
+    const { hookTurnOwner } = await import("../../src/runtime/hook-turn-owner");
+    const paths = resolveRuntimePaths(temporary());
+    const dir = path.join(paths.state, "turn-owners");
+    mkdirSync(dir, { recursive: true });
+    const old = path.join(dir, "1".repeat(64) + ".json");
+    const other = path.join(dir, "other.json");
+    for (const file of [old, other]) {
+      writeFileSync(file, "{}");
+      utimesSync(file, 0, 0);
+    }
+    const owner = hookTurnOwner(paths, "hermes", "session", "turn");
+    owner.begin("alice", "turn");
+    expect(owner.matches("alice", "turn")).toBe(true);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(other)).toBe(true);
+  });
+  it.each(["hermes", "opencode"] as const)("rejects a %s completion after reinstalling for another profile", async name => {
+    const runtimeHome = temporary();
+    for (const profileName of ["alice", "bob"]) await setupRuntimeProfile({
+      home: runtimeHome, profileName, apiBase: "http://127.0.0.1:0", ...generateRuntimeIdentity(), makeDefault: false,
+    });
+    const alice = { ...config, name, runtimeHome, profileName: "alice" };
+    const bob = { ...alice, profileName: "bob" };
+    const turn = { workspaceRoot: runtimeHome, sessionId: "s", turnId: "t", prompt: "alice only", summary: "private" };
+    vi.spyOn(hookRuntime, "ensureHookRuntime").mockResolvedValue();
+    const status = vi.spyOn(LocalRuntimeClient.prototype, "status").mockResolvedValue({ profile: { memoryMode: "auto" } } as any);
+    vi.spyOn(NativeHostRuntimeAdapter.prototype, "prepareTurn").mockResolvedValue({ packId: null, contextText: "" } as any);
+    const completed = vi.spyOn(NativeHostRuntimeAdapter.prototype, "completeTurn").mockResolvedValue(undefined as any);
+    expect((await dispatchNativeHostEvent(alice, "prepare", turn)).ok).toBe(true);
+    expect(await dispatchNativeHostEvent(bob, "complete", turn)).toMatchObject({ ok: true, skipped: true });
+    expect(completed).not.toHaveBeenCalled();
+    if (name === "hermes") {
+      const failed = vi.spyOn(NativeHostRuntimeAdapter.prototype, "failTurn").mockResolvedValue(undefined as any);
+      await dispatchNativeHostEvent(alice, "failed", turn);
+      expect(failed).toHaveBeenCalledOnce();
+      expect(await dispatchNativeHostEvent(bob, "complete", turn)).toMatchObject({ ok: true, skipped: true });
+    }
+    expect(await dispatchNativeHostEvent(alice, "complete", turn)).toEqual({ ok: true });
+    expect(await dispatchNativeHostEvent(alice, "complete", turn)).toMatchObject({ ok: true, skipped: true });
+    status.mockResolvedValue({ profile: { memoryMode: "off" } } as any);
+    for (const event of ["prepare", "complete", "failed"] as const) {
+      expect(await dispatchNativeHostEvent(alice, event, turn)).toMatchObject({ ok: true, skipped: true });
+    }
+    expect(completed).toHaveBeenCalledOnce();
+  });
   it("keeps runtime configuration in attachment metadata for release-update rollback", async () => {
     const attachAdapter = vi.fn(async () => ({}));
     const adapter = new NativeHostRuntimeAdapter(config, { attachAdapter, emitEvent: vi.fn(async () => ({})) } as unknown as LocalRuntimeClient);

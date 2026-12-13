@@ -191,7 +191,7 @@ const handleHook = async (event: "prepare" | "complete", input: AgyHookInput, ho
 	const directory = workspaceDirectoryPath(workspacePaths[0]!);
 	const profileName = workspaceProfileOverrideFor(readWorkspaceHookPolicy(paths), directory)?.profile ?? config.profileName;
 	const profile = loadProfile(paths, profileName);
-	const identity = profile ? digest(profile.npub) : "";
+	const identity = profile ? digest(JSON.stringify([profile.apiBase, profile.npub])) : "";
 	const promptHash = digest(prompt);
 	const sameRequest = active?.workspaceRoot === workspaceRoot && active.promptHash === promptHash;
 	const sameProfile = active?.profileName === profileName && active.identity === identity;
