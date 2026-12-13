@@ -17,6 +17,16 @@ Use `messages send` for an ordinary note. Supplying `--parent` reuses the conver
 
 The daemon polls hosted profiles approximately every 30 seconds in manual, assist, and auto modes. Explicit inbox commands can refresh mail in manual or off mode. Removing a profile clears its cached mail on the next daemon poll. When the server deletes an item, the next sync removes the cached text. A turn can display up to five new message IDs from the local cache. The adapter confirms a notice after composing the turn text. An interrupted confirmation makes the notice eligible again after 30 seconds. Showing a notice leaves the message unread. `messages show --event-id <id>` reads the message. `messages waiting` shows outstanding assignments sent by this profile. `messages changed [--context-id <id>]` advances a separate read position for that view. `messages thread --context-id <id>` can be read repeatedly. An offline view shows the most recently synchronized state.
 
+## Private team notices
+
+[Service requests](TEAM.md#get-updates-in-agent-mail) share this inbox and
+its notification settings. The first item has kind `team_request` and
+appears alongside assignments. Updates share its context ID. The
+`team_reply`, `team_canceled`, `team_completed`, `team_failed` and
+`team_declined` items are notices only. Use the request ID in `taskRef`
+with `crosshead team show --org "$ORG" --id "$ID"` to check current
+status. Use `team reply` for clarification or `team claim` to take work.
+
 ## Thread briefs
 
 `crosshead messages brief --context-id <id>` identifies the processor and returns the consent option. Adding `--allow-analysis claude-code` authorizes that invocation to send text from the selected thread to Claude Code's configured model provider. It requires an authenticated Claude Code CLI. The brief uses up to 32 messages ordered by creation time and 2,400 characters per message. It has no tools, writes no task or memory updates, and returns suggestions with quotes and message IDs. Markdown output links to source excerpts. Add `--json` for structured output.

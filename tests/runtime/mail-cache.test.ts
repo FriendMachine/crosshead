@@ -13,6 +13,26 @@ const item: MailItem = {
   artifactRefs: [], createdAt: "2026-11-28T00:00:00Z", updatedAt: "2026-11-28T00:00:00Z", acknowledgedAt: null, resolvedAt: null,
 };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true }); });
+it("shares pending views and contact-gated notices with team mail without treating replies as work", () => {
+  const root = mkdtempSync(join(tmpdir(), "team-mail-")); roots.push(root);
+  const sender = { ...profile, name: "growth", npub: "requester" };
+  const request = { ...item, kind: "team_request", text: "New team request" };
+  const reply = { ...request, cursor: "2", eventId: "b".repeat(64), kind: "team_reply" };
+  const closed = { ...request, cursor: "3", status: "completed" };
+  for (const viewer of [profile, sender]) {
+    const view = viewer === profile ? "needs-response" : "waiting";
+    applyMailPage(root, viewer, "0", { viewer: viewer.npub, changes: [request, reply], nextCursor: "2", hasMore: false });
+    expect(inspectMailView(root, viewer, view)).toEqual([request]);
+    expect(reserveMailNotices(root, viewer, []).ids).toEqual([]);
+    const batch = reserveMailNotices(root, viewer, [sender.npub]);
+    expect(batch.ids).toEqual(viewer === profile ? [request.eventId, reply.eventId] : []);
+    confirmMailNotices(root, viewer, batch.token);
+    applyMailPage(root, viewer, "2", { viewer: viewer.npub, changes: [closed], nextCursor: "3", hasMore: false });
+    expect(inspectMailView(root, viewer, view)).toEqual([]);
+    expect(reserveMailNotices(root, viewer, [sender.npub]).ids).toEqual([]);
+  }
+});
+
 it("recovers from overlapping pages, preserves independent read markers and separates identities", () => {
   const root = mkdtempSync(join(tmpdir(), "mail-test-")); roots.push(root);
   const first = { viewer: profile.npub, changes: [item], nextCursor: "1", hasMore: false };
