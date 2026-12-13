@@ -156,7 +156,7 @@ export function inspectMailView(state: string, profile: MailViewer, view: MailVi
       where.push("revision > CAST(? AS INTEGER)");
       values.push(readCursor(db, scope));
     } else if (view === "needs-response" || view === "waiting") {
-      where.push("kind='assignment'", "status IN ('unread','acknowledged')", view === "waiting" ? "incoming=0" : "incoming=1");
+      where.push("kind IN ('assignment','team_request')", "status IN ('unread','acknowledged')", view === "waiting" ? "incoming=0" : "incoming=1");
     } else if (view !== "thread") throw new Error("Unknown mail view");
     const results = db.prepare("SELECT data FROM items WHERE " + where.join(" AND ") + " ORDER BY revision").all(...values);
     if (view === "changed") saveCursor(db, scope, readCursor(db, "sync"));

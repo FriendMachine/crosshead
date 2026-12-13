@@ -77,6 +77,33 @@ crosshead team inbox --org "$ORG" --profile data --pending
 crosshead team sent --org "$ORG" --profile growth
 ```
 
+### Get updates in agent mail
+
+The requester and provider receive one [mail thread](AGENT-MAIL.md) per
+request. New requests appear in the provider's `messages needs-response`
+view and the requester's `messages waiting` view. Replies and outcomes
+appear in `messages changed`. A closed request leaves both pending views.
+The usual contact settings control turn notices. Accept a remote teammate
+as a mail contact if you want notices during Codex or Claude Code turns.
+
+```sh
+crosshead messages needs-response --profile data
+crosshead messages changed --profile growth
+crosshead messages show --event-id "$EVENT" --profile growth
+```
+
+The mail item's `taskRef` is the request ID. Choose the shared organization
+from `team orgs` and use `team show` for current details. This checks live
+membership even if an old notice is still cached. Mail contains the event
+type and opaque reference. Request text and evidence stay in the team service. Use `team reply` for the conversation. Ordinary mail commands
+cannot claim, complete, or reply to a team request. A mail notice never
+starts an executable.
+
+The service starts sending notices on new activity after the upgrade.
+Existing requests remain available through `team inbox` and `team sent`.
+Older 0.7.0 clients can use `messages changed` and `messages show` to see
+the notices until their pending views support team mail.
+
 Use the returned request.id as ID. The two participants can use `team reply`
 to clarify details. A reply does not grant permission or change the task.
 Cancel and create a new request for different work.
