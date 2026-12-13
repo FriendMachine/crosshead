@@ -135,7 +135,8 @@ it("keeps an observed legacy prompt through a startup outage and reports content
     emit.mockClear().mockRejectedValueOnce(new Error("hosted read failed"));
     await expect(invoke("UserPromptSubmit", { prompt: "Inspect the serializer" })).rejects.toThrow("hosted read failed");
     await invoke("Stop", { session_id: "foreign", last_assistant_message: "unrelated" });
-    await invoke("Stop", { last_assistant_message: "Duration is in seconds" });
+    emit.mockRejectedValueOnce(new Error("still offline"));
+    await expect(invoke("Stop", { last_assistant_message: "Duration is in seconds" })).rejects.toThrow("still offline");
     const completed = emit.mock.calls.map(([event]) => event).filter(event => event.type === "turn.completed");
     expect(completed).toHaveLength(1);
     expect(completed[0]).toMatchObject({ sessionId: "active", payload: { goal: "Inspect the serializer" } });

@@ -705,6 +705,14 @@ export const runOnlyBotsClaudeCodeHookCli = async (
     const turnWorkspaceRoot = turnState.workspaceRoot;
     const prompt = turnState.prompt ?? null;
     const packId = turnState.packId ?? null;
+    // Stop is terminal. Consume the matched state before asynchronous delivery
+    // so a failed request cannot expose this turn to compaction or a replay.
+    hookTurnOwner(paths, "claude-code", sessionId).clear();
+    clearHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), sessionId, turnId, {
+      workspaceRoot: turnWorkspaceRoot,
+      workspaceId: turnState.workspaceId,
+      lastContextReadAt: turnState.lastContextReadAt,
+    });
     const failed =
       pickBoolean(payload, ["failed", "failure", "error", "is_error", "isError"]) ??
       (() => {
@@ -794,12 +802,6 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       taskSucceeded: !failed,
       transcript,
       taskEvidence,
-    });
-    if (owns(turnState)) hookTurnOwner(paths, "claude-code", sessionId).clear();
-    clearHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), sessionId, turnId, {
-      workspaceRoot: turnWorkspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: turnState.lastContextReadAt,
     });
     
     return;

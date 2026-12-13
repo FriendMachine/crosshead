@@ -695,6 +695,14 @@ export const runOnlyBotsCodexHookCli = async (
     const turnWorkspaceRoot = turnState.workspaceRoot;
     const prompt = turnState.prompt ?? null;
     const packId = turnState.packId ?? null;
+    // Stop is terminal. Consume the matched state before asynchronous delivery
+    // so a failed request cannot expose this turn to compaction or a replay.
+    hookTurnOwner(paths, "codex", sessionId).clear();
+    clearHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), sessionId, turnId, {
+      workspaceRoot,
+      workspaceId: turnState.workspaceId,
+      lastContextReadAt: turnState.lastContextReadAt,
+    });
     const failed =
       pickBoolean(payload, ["failed", "failure", "error", "is_error", "isError"]) ??
       (() => {
@@ -789,12 +797,6 @@ export const runOnlyBotsCodexHookCli = async (
       taskSucceeded: !failed,
       transcript,
       taskEvidence,
-    });
-    if (owns(turnState)) hookTurnOwner(paths, "codex", sessionId).clear();
-    clearHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), sessionId, turnId, {
-      workspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: turnState.lastContextReadAt,
     });
     process.stdout.write(`${JSON.stringify({ continue: true })}\n`);
     return;
