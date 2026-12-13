@@ -11,7 +11,7 @@ import { workspaceDirectoryPath as directoryPath, workspaceRepositoryRoot as rep
 export { workspaceProjectRoot } from "./workspace-identity";
 import { loadProfile, profileFile, resolveRuntimePaths, type RuntimePaths } from "./runtime-persistence";
 import { isLocalOnlyRuntimeProfile, legacyOwnerFile, localHotMemoryAdoptionSnapshot, planLegacyLocalHotOwner, planLocalHotMemoryAdoption } from "./local-hot-memory";
-import { isRuntimeProfileName, resolveClaudeCodeHostHome, resolveCodexHostHome } from "./runtime-env";
+import { isRuntimeProfileName, resolveClaudeCodeHostHome, resolveCodexHostHome, resolveCrossheadProfile } from "./runtime-env";
 import { taskEvidenceCaptureEnabled } from "./task-evidence";
 
 export type HookScope = "project" | "all" | "manual";
@@ -64,7 +64,10 @@ const readText = (file: string): string | null => {
 export const readWorkspaceHookPolicy = (paths: RuntimePaths): HookPolicy | null => {
   const file = policyFile(paths);
   assertManagedFilePath(file, paths.home);
-  const text = readText(file);
+  return parseWorkspaceHookPolicy(paths, file, readText(file));
+};
+
+const parseWorkspaceHookPolicy = (paths: RuntimePaths, file: string, text: string | null): HookPolicy | null => {
   if (text === null) return null;
   let data: unknown;
   try { data = JSON.parse(text); } catch { throw new Error(`Invalid Crosshead workspace hook settings in ${file}. Run crosshead workspace repair --home ${shellQuote(paths.home)} to preserve the damaged file and pause automatic hooks.`); }
@@ -268,6 +271,7 @@ export const inspectWorkspaceHooks = (home?: string, directory?: string) => {
     if (resolved) location = { directory: resolved, repository: repositoryRoot(resolved) };
   }
   catch { workspaceError = `Workspace directory is unavailable: ${directory}`; }
+  const shellProfile = resolved ? resolveCrossheadProfile() : undefined;
   const bindings = (workspaceError ? [] : policy?.bindings ?? []).flatMap((binding) => {
     if (!resolved) return [binding];
     const scoped = workspaceHookForInvocation(policy, binding.host, binding.id, resolved, location);
@@ -307,6 +311,9 @@ export const inspectWorkspaceHooks = (home?: string, directory?: string) => {
       } catch { profileState = "invalid"; }
       return {
 	...binding, file, configured, profileState,
+	profileWarning: shellProfile && isRuntimeProfileName(shellProfile) && shellProfile !== binding.profile
+	  ? `Profile mismatch. This shell selects ${shellProfile} for CLI commands, but ${binding.host} hooks use ${binding.profile}. Check your environment or use crosshead workspace profile set --profile <name> in the project.`
+	  : null,
 	memoryMode: profileState === "ready" ? profile!.memoryMode : null,
 	startup: configured ? observation("startup") : null,
 	resume: configured ? observation("resume") : null,
@@ -319,6 +326,8 @@ export type WorkspaceHookTarget = {
   directory: string;
   hosts: HookHost[];
   profile: string;
+  /** An implicit selection must still match the binding seen at the prompt. */
+  expectedProfile?: string | null;
   sourceExcerpts?: boolean;
 };
 
@@ -329,8 +338,6 @@ type PlanOptions = {
   scope: HookScope;
   targets: WorkspaceHookTarget[];
   remove?: { directory: string; hosts: HookHost[] };
-  /** Set (profile) or clear (null) the override for one directory. */
-  override?: { directory: string; profile: string | null };
   removeHost?: HookHost;
   cleanup?: boolean;
   refresh?: boolean;
@@ -339,7 +346,11 @@ type PlanOptions = {
 
 export const planWorkspaceHooks = (options: PlanOptions) => {
   const paths = resolveRuntimePaths(options.home);
-  const previous = readWorkspaceHookPolicy(paths);
+  // Apply must compare against the exact settings used to build the plan.
+  const file = policyFile(paths);
+  assertManagedFilePath(file, paths.home);
+  const before = readText(file);
+  const previous = parseWorkspaceHookPolicy(paths, file, before);
   const policy: HookPolicy = {
     version: 1, scope: options.scope,
     bindings: previous?.scope === options.scope ? [...previous.bindings] : [],
@@ -350,20 +361,7 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
   for (const { host, root, sourceExcerpts } of previous?.bindings ?? []) {
     if (!sourceExcerpts && !optOuts.some(o => o.host === host && o.root === root)) optOuts.push({ host, root });
   }
-  const overrides = [...(previous?.overrides ?? [])];
-  if (options.override) {
-    const root = directoryPath(options.override.directory);
-    if (root === path.parse(root).root || root === realHome(homedir())) {
-      throw new Error("Choose a directory inside your home. To change the profile everywhere else, run crosshead quickstart --scope all --profile <name>.");
-    }
-    const profile = options.override.profile;
-    if (profile !== null && !isRuntimeProfileName(profile)) throw new Error(`Invalid profile name: ${profile}`);
-    const index = overrides.findIndex((entry) => entry.root === root);
-    if (index >= 0) overrides.splice(index, 1);
-    if (profile !== null) overrides.push({ root, profile });
-    overrides.sort((a, b) => a.root.localeCompare(b.root));
-  }
-  if (overrides.length) policy.overrides = overrides;
+  if (previous?.overrides?.length) policy.overrides = previous.overrides;
   if (options.removeHost) policy.bindings = policy.bindings.filter((binding) => binding.host !== options.removeHost);
   if (options.remove) {
     const root = existsSync(options.remove.directory) ? workspaceProjectRoot(options.remove.directory) : path.resolve(options.remove.directory);
@@ -387,6 +385,9 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
       if (planned.has(key)) throw new Error(`Choose one profile per host in ${root ?? "all projects"}.`);
       planned.add(key);
       const existing = policy.bindings.find((binding) => binding.root === root && binding.host === host);
+      if (target.expectedProfile !== undefined && (existing?.profile ?? null) !== target.expectedProfile) {
+	throw new Error("The saved host profile changed during setup. Run setup again to review it.");
+      }
       const resolvedHome = hostHome(host, options);
       const info = root ? gitInfo(root) : null;
       const registration = root && (!info || info.tracked.has(projectHookPath(host))) ? "user" : "project";
@@ -525,10 +526,9 @@ export const planWorkspaceHooks = (options: PlanOptions) => {
     if (pin && !edits.has(pin.file)) edits.set(pin.file, { file: pin.file, root: paths.home, before: null, after: pin.content });
   }
   const ownerPin = edits.get(legacyOwnerFile(paths.state)) ?? null;
-  const file = policyFile(paths);
-  const before = readText(file);
   const after = `${JSON.stringify(policy, null, 2)}\n`;
   if (before !== after) edits.set(file, { file, root: paths.home, before, after });
+  else guards.push({ file, root: paths.home, before });
   for (const edit of edits.values()) assertManagedFilePath(edit.file, edit.root);
   return { paths, policy, edits: [...edits.values()], guards, sourceSnapshots, ownerPin, retired };
 };
@@ -538,6 +538,34 @@ const realHome = (home: string): string => {
 };
 
 export type WorkspaceHookPlan = ReturnType<typeof planWorkspaceHooks>;
+
+// Directory routing is read at hook invocation. A profile change must never
+// reinstall hooks, normalize host settings, or rewrite another workspace.
+export const planWorkspaceProfileOverride = (paths: RuntimePaths, directory: string, profile: string | null): WorkspaceHookPlan => {
+  const file = policyFile(paths);
+  assertManagedFilePath(file, paths.home);
+  const before = readText(file);
+  const policy = parseWorkspaceHookPolicy(paths, file, before);
+  if (before === null || !policy || policy.scope === "manual") {
+    throw new Error("Profile overrides apply to automatic hooks. Run crosshead quickstart --scope all or --scope project first.");
+  }
+  const root = directoryPath(directory);
+  if (root === path.parse(root).root || root === realHome(homedir())) {
+    throw new Error("Choose a directory inside your home. To change the profile everywhere else, run crosshead quickstart --scope all --profile <name>.");
+  }
+  if (profile !== null && !isRuntimeProfileName(profile)) throw new Error(`Invalid profile name: ${profile}`);
+  const current = policy.overrides?.find(entry => entry.root === root)?.profile ?? null;
+  const edits: Edit[] = [];
+  if (current !== profile) {
+    const overrides = (policy.overrides ?? []).filter(entry => entry.root !== root);
+    if (profile !== null) overrides.push({ root, profile });
+    policy.overrides = overrides.length ? overrides.sort((a, b) => a.root.localeCompare(b.root)) : undefined;
+    const settings = { ...JSON.parse(before), overrides: policy.overrides };
+    edits.push({ file, root: paths.home, before, after: `${JSON.stringify(settings, null, 2)}\n` });
+  }
+  const guards = edits.length ? [] : [{ file, root: paths.home, before }];
+  return { paths, policy, edits, guards, sourceSnapshots: [], ownerPin: null, retired: [] };
+};
 
 export const summarizeWorkspaceHookPlan = (plan: WorkspaceHookPlan) => ({
   scope: plan.policy.scope,

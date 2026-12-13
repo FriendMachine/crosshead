@@ -261,7 +261,7 @@ export const doctorFromCli = async (argv: string[]): Promise<string> => {
 			? workspaceHooks.bindings.map((binding) => ({
 				id: `${binding.host.replace("-", "_")}_hooks`,
 				ok: binding.configured && binding.memoryMode !== null,
-				message: `profile=${binding.profile}; ${workspaceBindingStatus(binding, workspaceHooks.workspace)}. ${binding.file}`,
+				message: `profile=${binding.profile}; ${workspaceBindingStatus(binding, workspaceHooks.workspace)}. ${binding.file}${binding.profileWarning ? " " + binding.profileWarning : ""}`,
 			}))
 			: [{ id: "workspace_hooks", ok: true, message: "No automatic Crosshead hooks apply in this directory." }];
 	const checks = [...daemonReport.checks, ...hookChecks];

@@ -43,7 +43,10 @@ it("keeps the all-projects default while nearer directory overrides choose the p
     cli(["quickstart", "--scope", "all", "--adapter", "both", "--profile", "default", "--port", "0", ...common]);
     const policyFile = path.join(home, "config/workspace-hooks.json");
     const policyBefore = readFileSync(policyFile, "utf8");
-    const settingsBefore = readFileSync(path.join(claudeHome, "settings.json"), "utf8");
+    // Hosts may reformat their settings or add unrelated hooks after setup.
+    const hostFile = path.join(claudeHome, "settings.json");
+    const settingsBefore = JSON.stringify({ ...JSON.parse(readFileSync(hostFile, "utf8")), custom: true });
+    writeFileSync(hostFile, settingsBefore);
 
     const preview = JSON.parse(cli(["workspace", "profile", "set", "--workspace-root", umbrella, "--profile", "umbrella", "--dry-run", "--json"]));
     expect(preview.overrides).toEqual([{ root: umbrella, profile: "umbrella" }]);
@@ -89,6 +92,7 @@ it("keeps the all-projects default while nearer directory overrides choose the p
     cli(["workspace", "profile", "clear", "--workspace-root", research]);
     expect(readFileSync(policyFile, "utf8")).toBe(policyBefore);
 
+    expect(readFileSync(hostFile, "utf8")).toBe(settingsBefore);
     // A malformed override pauses hooks like any other damaged policy.
     writeFileSync(policyFile, JSON.stringify({ ...JSON.parse(policyBefore), overrides: [{ root: "relative", profile: "loom" }] }));
     expect(run(["workspace", "check", "--workspace-root", outside, "--json"]).stdout).toContain("Invalid Crosshead workspace hook settings");

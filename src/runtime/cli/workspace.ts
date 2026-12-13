@@ -6,10 +6,10 @@ import { taskEvidenceCaptureEnabled } from "../task-evidence";
 import type { HookHost } from "../host-hook-spec";
 import { loadAdapterRecord, loadProfile, loadRuntimeConfig, resolveRuntimePaths } from "../runtime-persistence";
 import {
-  applyWorkspaceHookPlan, assertWorkspacePlanCurrent, inspectWorkspaceHooks, planWorkspaceHooks, prepareWorkspaceProfileCreation, readWorkspaceHookPolicy, repairWorkspaceHookPolicy, summarizeWorkspaceHookPlan,
+  applyWorkspaceHookPlan, assertWorkspacePlanCurrent, inspectWorkspaceHooks, planWorkspaceHooks, planWorkspaceProfileOverride, prepareWorkspaceProfileCreation, readWorkspaceHookPolicy, repairWorkspaceHookPolicy, summarizeWorkspaceHookPlan,
   withWorkspaceSetupLock, workspaceBindingStatus, workspaceProjectRoot, type HookScope, type WorkspaceHookTarget,
 } from "../workspace-hooks";
-import { isRuntimeProfileName } from "../runtime-env";
+import { isRuntimeProfileName, resolveCrossheadProfile } from "../runtime-env";
 import { uninstallCodexFromCli } from "../codex-adapter";
 import { uninstallClaudeCodeFromCli } from "../claude-code-adapter";
 import { installCoreFromCli, keygenFromCli, registrationDeferredLines } from "./core";
@@ -43,6 +43,30 @@ const profileSnapshot = (paths: ReturnType<typeof resolveRuntimePaths>, name: st
   return profile ? JSON.stringify([profile.npub, profile.apiBase, profile.memoryMode, profile.workspaceScope]) : null;
 };
 
+// Resolve each host separately. A single "both" setup can refresh two
+// different identities, even when the caller has a third one in its shell.
+const setupTargets = (
+  paths: ReturnType<typeof resolveRuntimePaths>, scope: HookScope, directory: string,
+  hosts: HookHost[], chosen: string | undefined, fallback: string, capture?: boolean,
+): WorkspaceHookTarget[] => {
+  if (chosen !== undefined || scope === "manual") {
+    return [{ directory, hosts, profile: chosen ?? fallback, sourceExcerpts: capture }];
+  }
+  const root = scope === "project" ? workspaceProjectRoot(directory) : null;
+  const policy = readWorkspaceHookPolicy(paths);
+  // Only a new binding in the current project can inherit its shell preference.
+  const local = root && workspaceProjectRoot(process.cwd()) === root ? resolveCrossheadProfile() : undefined;
+  return hosts.map((host) => {
+    const saved = policy?.bindings.find(binding => binding.host === host && binding.root === root);
+    if (saved && !loadProfile(paths, saved.profile)) {
+      throw new Error(`Saved profile ${saved.profile} is unavailable. Restore it or choose an explicit --profile.`);
+    }
+    const profile = saved?.profile ?? local ?? fallback;
+    if (!isRuntimeProfileName(profile)) throw new Error("Choose a valid --profile for this workspace.");
+    return { directory, hosts: [host], profile, expectedProfile: saved?.profile ?? null, sourceExcerpts: capture };
+  });
+};
+
 const describePlan = (plan: ReturnType<typeof summarizeWorkspaceHookPlan>): string => [
   `Crosshead scope: ${plan.scope === "project" ? "selected projects" : plan.scope === "all" ? "all projects" : "manual commands only"}`,
   ...plan.bindings.map((binding) => `  ${binding.root ?? "Every directory"} · ${binding.host} · profile ${binding.profile} · source excerpts ${binding.sourceExcerpts ? "on" : "off"}`),
@@ -64,6 +88,7 @@ export const formatWorkspaceHookInspection = (inspection: ReturnType<typeof insp
     const status = workspaceBindingStatus(binding, inspection.workspace);
     return [
       `${binding.host} · ${binding.root ?? "all projects"} · profile ${binding.profile} · ${status} · source excerpts ${binding.sourceExcerpts ? "on" : "off"}`,
+      ...(binding.profileWarning ? [`  ${binding.profileWarning}`] : []),
       `  ${binding.file}`,
       ...(binding.startup ? [`  Startup observed ${binding.startup.observedAt}`] : []),
       ...(binding.resume ? [`  Resume observed ${binding.resume.observedAt}`] : []),
@@ -80,19 +105,15 @@ const workspaceProfileFromCli = async (action: string | undefined, flags: Flags,
   const options = planOptions(flags);
   const paths = resolveRuntimePaths(options.home);
   const profile = action === "set" ? str(flags, "profile") ?? null : null;
-  if (action === "set" && (profile === null || !isRuntimeProfileName(profile) || !loadProfile(paths, profile))) {
+  if (action === "set" && profile === null) throw new Error("Pass --profile <name> explicitly to change the saved directory profile.");
+  if (profile !== null && (!isRuntimeProfileName(profile) || !loadProfile(paths, profile))) {
     throw new Error("Choose an existing --profile, or create one with crosshead keygen --setup --profile <name> --api-base <url> --no-default.");
   }
-  const current = readWorkspaceHookPolicy(paths);
-  if (!current || current.scope === "manual") {
-    throw new Error("Profile overrides apply to automatic hooks. Run crosshead quickstart --scope all or --scope project first.");
-  }
-  const plan = () => planWorkspaceHooks({ ...options, scope: current.scope, targets: [], refresh: true, override: { directory, profile } });
-  const preview = summarizeWorkspaceHookPlan(plan());
+  const plan = planWorkspaceProfileOverride(paths, directory, profile);
+  const preview = summarizeWorkspaceHookPlan(plan);
   if (enabled(flags, "dry-run")) return flags.json ? JSON.stringify({ applied: false, ...preview }, null, 2) : describePlan(preview);
   await withWorkspaceSetupLock(paths, async () => {
-    if (readWorkspaceHookPolicy(paths)?.scope !== current.scope) throw new Error("Workspace scope changed. Run the command again.");
-    applyWorkspaceHookPlan(plan());
+    applyWorkspaceHookPlan(plan);
   });
   const inspection = inspectWorkspaceHooks(options.home, directory);
   return flags.json ? JSON.stringify({ applied: true, ...inspection }, null, 2) : formatWorkspaceHookInspection(inspection);
@@ -115,11 +136,6 @@ export const workspaceHooksFromCli = async (argv: string[]): Promise<string> => 
   if (command !== "add" && command !== "remove") throw new Error("Choose workspace add, remove, profile, list, check, repair, or link");
   const hosts = selectedHosts(str(flags, "adapter") ?? (command === "remove" ? "both" : ""));
   const paths = resolveRuntimePaths(options.home);
-  const profile = str(flags, "profile") ?? loadRuntimeConfig(paths).defaultProfile;
-  if (command === "add" && (!profile || !isRuntimeProfileName(profile) || !loadProfile(paths, profile))) {
-    throw new Error("Choose an existing --profile, or run crosshead quickstart to create one.");
-  }
-  const selectedProfileBefore = profile ? profileSnapshot(paths, profile) : null;
   const current = inspectWorkspaceHooks(options.home);
   if (current.error) throw new Error(current.error);
   if (command === "add" && current.scope === "all") {
@@ -128,9 +144,16 @@ export const workspaceHooksFromCli = async (argv: string[]): Promise<string> => 
   if (command === "remove" && current.scope !== "project") {
     throw new Error("Project removal requires project scope. Run crosshead quickstart --scope manual to turn off automatic hooks.");
   }
+  const targets = command === "add" ? setupTargets(paths, "project", directory, hosts,
+    str(flags, "profile"), loadRuntimeConfig(paths).defaultProfile ?? "", sourceExcerpts(flags)) : [];
+  const profilesBefore = new Map<string, string>();
+  for (const { profile } of targets) {
+    const snapshot = isRuntimeProfileName(profile) && profileSnapshot(paths, profile);
+    if (!snapshot) throw new Error("Choose an existing --profile, or run crosshead quickstart to create one.");
+    profilesBefore.set(profile, snapshot);
+  }
   const plan = planWorkspaceHooks({
-    ...options, scope: "project",
-    targets: command === "add" ? [{ directory, hosts, profile: profile!, sourceExcerpts: sourceExcerpts(flags) }] : [],
+    ...options, scope: "project", targets,
     ...(command === "remove" ? { remove: { directory, hosts } } : {}),
   });
   const preview = summarizeWorkspaceHookPlan(plan);
@@ -146,7 +169,9 @@ export const workspaceHooksFromCli = async (argv: string[]): Promise<string> => 
   }
   if (!existsSync(path.join(paths.bin, "crosshead"))) throw new Error("Install the Crosshead CLI first with crosshead install.");
   await withWorkspaceSetupLock(paths, async () => {
-    if (command === "add" && profileSnapshot(paths, profile!) !== selectedProfileBefore) throw new Error("Profile changed since preview. Run workspace add again.");
+    for (const [profile, before] of profilesBefore) {
+      if (profileSnapshot(paths, profile) !== before) throw new Error("Profile changed since preview. Run workspace add again.");
+    }
     applyWorkspaceHookPlan(plan);
   });
   const inspection = inspectWorkspaceHooks(options.home, existsSync(directory) ? directory : undefined);
@@ -179,7 +204,7 @@ export const uninstallWorkspaceHostFromCli = async (host: HookHost, argv: string
   return `Uninstalled Crosshead for ${host}.`;
 };
 
-const guidedSetup = async (flags: Flags, fallbackProfile: string, profiles: string[]) => {
+const guidedSetup = async (paths: ReturnType<typeof resolveRuntimePaths>, flags: Flags, fallbackProfile: string, profiles: string[]) => {
   const terminal = createInterface({ input: process.stdin, output: process.stderr });
   const ask = async (question: string, fallback: string): Promise<string> =>
     (await terminal.question(`${question} [${fallback}] `)).trim() || fallback;
@@ -193,7 +218,9 @@ const guidedSetup = async (flags: Flags, fallbackProfile: string, profiles: stri
     do {
       const directory = scope === "project" ? await ask("Project directory", str(flags, "workspace-root") ?? process.cwd()) : process.cwd();
       const hosts = scope === "manual" ? [] : selectedHosts(await ask("Host (codex, claude-code, or both)", "codex"));
-      const profile = await ask("Profile name (choose an existing name or enter a new one)", fallbackProfile);
+      const defaults = setupTargets(paths, scope, directory, hosts, str(flags, "profile"), fallbackProfile);
+      const labels = defaults.map(target => target.hosts.length ? `${target.hosts.join(" and ")}: ${target.profile}` : target.profile);
+      const profile = (await terminal.question(`Profile name [Enter keeps ${labels.join(", ")}] `)).trim();
       let capture: boolean | undefined;
       if (hosts.length) {
 	process.stderr.write("Checkpoints can include your prompt and a summary. Source excerpts also preserve exact text from workspace reads. Synced excerpts can reach the service and later model prompts.\n");
@@ -203,7 +230,8 @@ const guidedSetup = async (flags: Flags, fallbackProfile: string, profiles: stri
 	if (answer && !/^(y(es)?|no?)$/i.test(answer)) throw new Error("Choose yes or no for source excerpts");
 	if (answer) capture = /^y/i.test(answer);
       }
-      targets.push({ directory, hosts, profile, sourceExcerpts: capture });
+      if (profile) targets.push({ directory, hosts, profile, sourceExcerpts: capture });
+      else for (const target of defaults) targets.push({ ...target, sourceExcerpts: capture });
     } while (scope === "project" && /^y(es)?$/i.test(await ask("Add another project?", "no")));
     return { scope, targets, confirm: async (preview: string) => {
       process.stderr.write(`\n${preview}\n`);
@@ -224,14 +252,12 @@ export const scopedQuickstartFromCli = async (flags: Flags, scripts: QuickstartC
   const knownProfiles = existsSync(paths.profiles)
     ? readdirSync(paths.profiles).filter((file) => file.endsWith(".json")).map((file) => file.slice(0, -5))
     : [];
-  const flow = guided ? await guidedSetup(flags, fallbackProfile, knownProfiles) : null;
+  const flow = guided ? await guidedSetup(paths, flags, fallbackProfile, knownProfiles) : null;
   try {
     const scope = flow?.scope ?? scopeValue(str(flags, "scope") ?? "project");
-    const targets = flow?.targets ?? [{
-      directory: str(flags, "workspace-root") ?? process.cwd(),
-      hosts: scope === "manual" ? [] : selectedHosts(str(flags, "adapter") ?? str(flags, "host") ?? "codex"),
-      profile: fallbackProfile, sourceExcerpts: sourceExcerpts(flags),
-    }];
+    const targets = flow?.targets ?? setupTargets(paths, scope, str(flags, "workspace-root") ?? process.cwd(),
+      scope === "manual" ? [] : selectedHosts(str(flags, "adapter") ?? str(flags, "host") ?? "codex"),
+      str(flags, "profile"), fallbackProfile, sourceExcerpts(flags));
     const names = [...new Set(targets.map((target) => target.profile))];
     if (names.some((name) => !isRuntimeProfileName(name))) throw new Error("Profile names must use 1–128 letters, numbers, dots, underscores, plus signs or hyphens.");
     const profilesBefore = new Map(names.map((name) => [name, profileSnapshot(paths, name)]));
