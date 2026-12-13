@@ -5,6 +5,7 @@ import path from "path";
 
 import { captureHotFinding } from "./hot-continuity";
 import { claimSessionStartContext, releaseSessionStartContext, resetSessionDelivery } from "./hook-session-context";
+import { hotSyncEnabled } from "./hot-sync-manager";
 import { hookTurnOwner } from "./hook-turn-owner";
 import { readLastAssistantMessage } from "./hook-transcript";
 import { recordTokenUsageHook, tokenUsagePhase } from "./token-usage";
@@ -549,6 +550,22 @@ export const runOnlyBotsClaudeCodeHookCli = async (
 		return;
 	}
 
+	// A host can compact between turns. Emit only the lifecycle boundary,
+	// never a prompt, transcript or tool evidence from an unmatched turn.
+	const compactEvent = normalizedEventName.replace(/_/g, "");
+	if ((compactEvent === "precompact" || compactEvent === "postcompact") && payloadSession &&
+	    !pickString(payload, ["turn_id", "turnId"]) && !hookTurnOwner(paths, "claude-code", payloadSession).present()) {
+		const boundary = { workspaceRoot, workspaceId, hostHome, sessionId: payloadSession };
+		if (compactEvent === "precompact") {
+			resetSessionDelivery(runtimeHome, "claude-code", { sessionId: payloadSession });
+			await adapter.compactStarted({ ...boundary, summary: "Host context compaction started" });
+		} else {
+			releaseSessionStartContext(runtimeHome, "claude-code", workspaceId);
+			await adapter.compactCompleted({ ...boundary, summary: "Host context compaction completed" });
+		}
+		return;
+	}
+
 	if (normalizedEventName === "precompact" || normalizedEventName === "pre_compact") {
 		const turnState = matchingStopTurn(state, payloadSession, pickString(payload, ["turn_id", "turnId"]));
 		if (!turnState || !turnState.sessionId || !owns(turnState)) return;
@@ -639,6 +656,15 @@ export const runOnlyBotsClaudeCodeHookCli = async (
     const hookObservedAt = nowIso();
     const turnState = selectHookTurnState(state, sessionId, turnId);
     const turnWorkspaceRoot = turnState.workspaceRoot;
+    const rememberTurn = (packId: string | null) => saveHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), {
+      sessionId, turnId, prompt, packId, workspaceRoot: turnWorkspaceRoot, workspaceId: turnState.workspaceId,
+      lastContextReadAt: hookObservedAt, updatedAt: hookObservedAt,
+    });
+    const owner = hookTurnOwner(paths, "claude-code", sessionId);
+    owner.begin(stateFile, turnId);
+    // Legacy session startup reads hosted memory synchronously. An outage
+    // must not orphan a prompt we actually observed before its Stop arrives.
+    if (!hotSyncEnabled()) rememberTurn(null);
     if (!turnState.sessionId || turnState.sessionId !== sessionId) {
       await adapter.sessionStarted({
         workspaceRoot: turnWorkspaceRoot,
@@ -648,7 +674,6 @@ export const runOnlyBotsClaudeCodeHookCli = async (
         hostVersion: pickString(payload, ["claude_version", "claudeVersion", "client.version"]) ?? "claude-code-hook",
       });
     }
-    hookTurnOwner(paths, "claude-code", sessionId).begin(stateFile, turnId);
     const prepared = await adapter.prepareTurn({
       workspaceRoot: turnWorkspaceRoot,
       workspaceId: turnState.workspaceId,
@@ -663,16 +688,7 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       sessionStart: (prompt ?? "").trim() ? claimSessionStartContext(runtimeHome, "claude-code", turnState.workspaceId, sessionId) : false,
       transcript: prompt ? [{ role: "user", content: prompt }] : [],
     });
-    saveHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), {
-      sessionId,
-      turnId,
-      prompt,
-      packId: prepared.packId,
-      workspaceRoot: turnWorkspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: hookObservedAt,
-      updatedAt: hookObservedAt,
-    });
+    if (owner.matches(stateFile, turnId) && (hotSyncEnabled() || prepared.packId)) rememberTurn(prepared.packId);
     if (prepared.contextText.trim().length > 0) {
       process.stdout.write(`${prepared.contextText.trim()}\n`);
     }

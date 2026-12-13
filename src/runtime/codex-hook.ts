@@ -17,6 +17,7 @@ import {
 import { compactContinuitySummary } from "./summary-compaction";
 import { captureHotFinding } from "./hot-continuity";
 import { claimSessionStartContext, releaseSessionStartContext, resetSessionDelivery } from "./hook-session-context";
+import { hotSyncEnabled } from "./hot-sync-manager";
 import { hookTurnOwner } from "./hook-turn-owner";
 import { readLastAssistantMessage } from "./hook-transcript";
 import { recordTokenUsageHook, tokenUsagePhase } from "./token-usage";
@@ -526,6 +527,22 @@ export const runOnlyBotsCodexHookCli = async (
 		return;
 	}
 
+	// A host can compact between turns. Emit only the lifecycle boundary,
+	// never a prompt, transcript or tool evidence from an unmatched turn.
+	const compactEvent = normalizedEventName.replace(/_/g, "");
+	if ((compactEvent === "precompact" || compactEvent === "postcompact") && payloadSession &&
+	    !pickString(payload, ["turn_id", "turnId"]) && !hookTurnOwner(paths, "codex", payloadSession).present()) {
+		const boundary = { workspaceRoot, workspaceId, hostHome, sessionId: payloadSession };
+		if (compactEvent === "precompact") {
+			resetSessionDelivery(runtimeHome, "codex", { sessionId: payloadSession });
+			await adapter.compactStarted({ ...boundary, summary: "Host context compaction started" });
+		} else {
+			releaseSessionStartContext(runtimeHome, "codex", workspaceId);
+			await adapter.compactCompleted({ ...boundary, summary: "Host context compaction completed" });
+		}
+		return;
+	}
+
 	if (normalizedEventName === "precompact" || normalizedEventName === "pre_compact") {
 		const turnState = matchingStopTurn(state, payloadSession, pickString(payload, ["turn_id", "turnId"]));
 		if (!turnState || !turnState.sessionId || !owns(turnState)) return;
@@ -620,6 +637,15 @@ export const runOnlyBotsCodexHookCli = async (
     const turnState = prior.workspaceId === workspaceId && prior.sessionId === sessionId
       ? prior : defaultHookState(workspaceRoot, workspaceId);
     const turnWorkspaceRoot = turnState.workspaceRoot;
+    const rememberTurn = (packId: string | null) => saveHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), {
+      sessionId, turnId, prompt, packId, workspaceRoot: turnWorkspaceRoot, workspaceId: turnState.workspaceId,
+      lastContextReadAt: hookObservedAt, updatedAt: hookObservedAt,
+    });
+    const owner = hookTurnOwner(paths, "codex", sessionId);
+    owner.begin(stateFile, turnId);
+    // Legacy session startup reads hosted memory synchronously. An outage
+    // must not orphan a prompt we actually observed before its Stop arrives.
+    if (!hotSyncEnabled()) rememberTurn(null);
     if (!turnState.sessionId || turnState.sessionId !== sessionId) {
       await adapter.sessionStarted({
         workspaceRoot: turnWorkspaceRoot,
@@ -629,7 +655,6 @@ export const runOnlyBotsCodexHookCli = async (
         hostVersion: pickString(payload, ["codex_version", "codexVersion", "client.version"]) ?? "codex-hook",
       });
     }
-    hookTurnOwner(paths, "codex", sessionId).begin(stateFile, turnId);
     const prepared = await adapter.prepareTurn({
       workspaceRoot: turnWorkspaceRoot,
       workspaceId: turnState.workspaceId,
@@ -644,16 +669,7 @@ export const runOnlyBotsCodexHookCli = async (
       sessionStart: (prompt ?? "").trim() ? claimSessionStartContext(runtimeHome, "codex", turnState.workspaceId, sessionId) : false,
       transcript: prompt ? [{ role: "user", content: prompt }] : [],
     });
-    saveHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), {
-      sessionId,
-      turnId,
-      prompt,
-      packId: prepared.packId,
-      workspaceRoot: turnWorkspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: hookObservedAt,
-      updatedAt: hookObservedAt,
-    });
+    if (owner.matches(stateFile, turnId) && (hotSyncEnabled() || prepared.packId)) rememberTurn(prepared.packId);
     process.stdout.write(
       `${JSON.stringify({
         continue: true,

@@ -43,6 +43,10 @@ export const hookTurnOwner = (paths: RuntimePaths, host: string, session: string
       pruneOwners(path.dirname(file));
     },
     matches,
+    present: () => {
+      try { lstatSync(file); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+    },
     clear: () => rmSync(file, { force: true }),
   };
 };
