@@ -255,8 +255,27 @@ export const recordWorkspaceHookStart = (
   }), paths.home);
 };
 
-export const workspaceHookStateFile = (paths: RuntimePaths, binding: WorkspaceHookBinding, root: string): string =>
-  `${workspaceHookStateBase(paths, binding, root)}.json`;
+// Profile overrides keep the binding ID. A Stop after a switch or key rotation
+// must never recover the previous owner's prompt, pack or task evidence.
+export const workspaceHookStateFile = (
+  paths: RuntimePaths, binding: WorkspaceHookBinding | undefined, host: HookHost, root: string,
+  profile: { name: string; apiBase: string; npub: string }
+): string => {
+  const key = createHash("sha256").update(JSON.stringify([host, root, profile.name, profile.apiBase, profile.npub])).digest("hex");
+  return path.join(paths.state, "workspace-hooks", binding?.id ?? "global-" + host, key + ".json");
+};
+
+export const matchingStopTurn = <T extends {
+  workspaceId: string; sessionId: string | null; turnId: string | null; updatedAt: string;
+}>(state: { activeTurns: Record<string, T>; workspaceId: string }, session: string | null, id: string | null): T | null => {
+  // Both hosts can omit the turn ID. Never use top-level SessionStart state
+  // as evidence that a prompt was observed for this session.
+  const turns = Object.values(state.activeTurns).filter(t =>
+    t.workspaceId === state.workspaceId && t.turnId && (!session || t.sessionId === session) && (!id || t.turnId === id)
+  );
+  if (!session && turns.length !== 1) return null;
+  return turns.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).at(-1) ?? null;
+};
 
 export const inspectWorkspaceHooks = (home?: string, directory?: string) => {
   const paths = resolveRuntimePaths(home);

@@ -5,7 +5,7 @@ const object = (value: unknown): Record<string, unknown> | null =>
 
 // Read only the tail of a native transcript. Partial JSONL records and a concurrent
 // trailing write must not hide the preceding complete assistant message.
-export const readLastAssistantMessage = (filePath: string | null, sessionId?: string | null): string | null => {
+export const readLastAssistantMessage = (filePath: string | null, sessionId?: string | null, since?: string | null): string | null => {
   if (!filePath) return null;
   let fd: number | undefined;
   try {
@@ -23,10 +23,14 @@ export const readLastAssistantMessage = (filePath: string | null, sessionId?: st
       const recordedSession = entry.sessionId ?? entry.session_id;
       if (sessionId && typeof recordedSession === "string" && recordedSession !== sessionId) continue;
       const payload = object(entry.payload);
+      const message = object(entry.message) ?? object(payload?.payload) ?? payload;
+      // A failed turn may have no reply yet. Do not borrow the answer from a
+      // previous prompt or the profile that used this session before us.
+      if (message?.role === "user" || entry.type === "user" || payload?.type === "user_message" || payload?.type === "task_started") return null;
+      if (since && !(typeof entry.timestamp === "string" && Date.parse(entry.timestamp) >= Date.parse(since))) continue;
       for (const key of ["last_agent_message", "lastAgentMessage", "last_assistant_message", "lastAssistantMessage"]) {
 	if (typeof payload?.[key] === "string" && payload[key].trim()) return payload[key].trim();
       }
-      const message = object(entry.message) ?? object(payload?.payload) ?? payload;
       if (message?.role !== "assistant") continue;
       const content = message.content;
       if (typeof content === "string" && content.trim()) return content.trim();

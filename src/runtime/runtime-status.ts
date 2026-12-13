@@ -329,7 +329,8 @@ export const loadEffectiveContinuityGovernorState = (
 		basePolicy: policyState.policy,
 		baseValidationErrors: policyState.validationErrors,
 		governorValidationErrors: governorFileState.validationErrors,
-		governorState,
+		governorState: policyState.validationErrors.length || governorFileState.validationErrors.length
+			? { ...governorState, invalidConfiguration: true } : governorState,
 		hostCapabilities,
 	};
 };

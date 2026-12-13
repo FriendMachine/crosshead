@@ -115,6 +115,42 @@ it.each([["codex", runOnlyBotsCodexHookCli], ["claude-code", runOnlyBotsClaudeCo
   expect(existsSync(path.join(f.paths.state, "lifecycle-events.jsonl"))).toBe(false);
 });
 
+it("keeps an observed legacy prompt through a startup outage and reports content-free compaction between turns", async () => {
+  const f = fixture();
+  await profile(f.home, "work");
+  f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "work", "--no-start");
+  vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", "false");
+  vi.spyOn(hookRuntime, "ensureHookRuntime").mockResolvedValue(undefined);
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  vi.spyOn(LocalRuntimeClient.prototype, "attachAdapter").mockResolvedValue({} as Awaited<ReturnType<LocalRuntimeClient["attachAdapter"]>>);
+  const emit = vi.spyOn(LocalRuntimeClient.prototype, "emitEvent").mockResolvedValue({ mode: "assist" } as Awaited<ReturnType<LocalRuntimeClient["emitEvent"]>>);
+  const bindings = inspectWorkspaceHooks(f.home).bindings;
+  expect(bindings).toHaveLength(2);
+  for (const binding of bindings) {
+    const hook = binding.host === "codex" ? runOnlyBotsCodexHookCli : runOnlyBotsClaudeCodeHookCli;
+    const invoke = (event: string, extra: Record<string, unknown> = {}) => hook(
+      [event, "--home", f.home, "--binding", binding.id],
+      JSON.stringify({ cwd: f.project, session_id: "active", ...extra })
+    );
+    emit.mockClear().mockRejectedValueOnce(new Error("hosted read failed"));
+    await expect(invoke("UserPromptSubmit", { prompt: "Inspect the serializer" })).rejects.toThrow("hosted read failed");
+    await invoke("Stop", { session_id: "foreign", last_assistant_message: "unrelated" });
+    emit.mockRejectedValueOnce(new Error("still offline"));
+    await expect(invoke("Stop", { last_assistant_message: "Duration is in seconds" })).rejects.toThrow("still offline");
+    const completed = emit.mock.calls.map(([event]) => event).filter(event => event.type === "turn.completed");
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({ sessionId: "active", payload: { goal: "Inspect the serializer" } });
+    emit.mockClear();
+    for (const event of ["PreCompact", "PostCompact"]) {
+      await invoke(event, { trigger: "manual", prompt: "should never be captured" });
+    }
+    await invoke("Stop", { last_assistant_message: "duplicate" });
+    const events = emit.mock.calls.map(([event]) => event);
+    expect(events.map(event => event.type)).toEqual(["compact.started", "compact.completed"]);
+    expect(JSON.stringify(events)).not.toMatch(/should never be captured|Inspect the serializer|taskEvidence/);
+  }
+});
+
 it("isolates marked child hooks during an active parent turn and keeps Codex fork hooks active", async () => {
   const f = fixture();
   await profile(f.home, "work");

@@ -5,6 +5,8 @@ import path from "path";
 
 import { captureHotFinding } from "./hot-continuity";
 import { claimSessionStartContext, releaseSessionStartContext, resetSessionDelivery } from "./hook-session-context";
+import { hotSyncEnabled } from "./hot-sync-manager";
+import { hookTurnOwner } from "./hook-turn-owner";
 import { readLastAssistantMessage } from "./hook-transcript";
 import { recordTokenUsageHook, tokenUsagePhase } from "./token-usage";
 
@@ -20,9 +22,8 @@ import {
   resolvePluginHostHome,
   writePluginSetupNotice,
 } from "./host-plugin-mode";
-import { ensureRuntimeHomeLayout } from "./local-runtime";
 import { loadProfile, writeJsonFile } from "./runtime-persistence";
-import { recordWorkspaceHookStart, workspaceHookStateFile } from "./workspace-hooks";
+import { matchingStopTurn, recordWorkspaceHookStart, workspaceHookStateFile } from "./workspace-hooks";
 import { assertSecureNodeRuntimeVersion } from "./node-runtime-version";
 
 type HookTurnState = {
@@ -88,8 +89,6 @@ const readStdinJson = (override?: string): Record<string, unknown> | null => {
     return null;
   }
 };
-
-const hookStateFile = (runtimeHome: string): string => path.join(ensureRuntimeHomeLayout(runtimeHome).state, "claude-code-hook.json");
 
 const defaultHookState = (workspaceRoot: string, workspaceId: string): HookState => ({
   sessionId: null,
@@ -456,6 +455,8 @@ export const runOnlyBotsClaudeCodeHookCli = async (
     });
     if (decision === "skip-duplicate") return;
   }
+  const payloadSession = pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]);
+  if (usagePhase === "start" && payloadSession) hookTurnOwner(paths, "claude-code", payloadSession).clear();
   if (usagePhase && profileName) {
     await recordTokenUsageHook({
       phase: usagePhase,
@@ -471,8 +472,6 @@ export const runOnlyBotsClaudeCodeHookCli = async (
 		home: runtimeHome,
 		hostHome,
       });
-  const stateFile = scoped ? workspaceHookStateFile(paths, scoped.binding, workspaceRoot) : hookStateFile(runtimeHome);
-  const state = loadHookState(stateFile, workspaceRoot, workspaceId);
 
   if (eventName === "help") {
     process.stdout.write(
@@ -485,20 +484,22 @@ export const runOnlyBotsClaudeCodeHookCli = async (
     await ensureHookRuntime(runtimeHome);
   }
 
+  const profile = profileName && loadProfile(paths, profileName);
+  if (!profile || profile.name !== profileName) return;
+  const stateFile = workspaceHookStateFile(paths, scoped?.binding, "claude-code", workspaceRoot, profile);
+  const state = loadHookState(stateFile, workspaceRoot, workspaceId);
+
+  const owns = (turn: HookTurnState) => !!turn.sessionId &&
+    hookTurnOwner(paths, "claude-code", turn.sessionId).matches(stateFile, turn.turnId);
   if (isPostToolUse) {
-    const sessionId =
-      pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]) ?? state.sessionId ?? null;
+    const sessionId = payloadSession ?? state.sessionId ?? null;
     const toolName = pickString(payload, ["tool_name", "toolName"]);
     if (!sessionId || !toolName) return;
     // The payload may carry no turn id. Attach to the session's most recently
     // started turn, never to an older one that a killed session left open.
     const requestedTurnId = pickString(payload, ["turn_id", "turnId"]) ?? null;
-    const sessionTurns = Object.values(state.activeTurns).filter((turn) => turn.sessionId === sessionId && turn.turnId)
-      .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
-    const turnState = sessionTurns.find((turn) => turn.turnId === requestedTurnId) ?? sessionTurns.at(-1)
-      ?? (state.sessionId === sessionId && state.turnId ? state : null);
-    // Only a turn this hook saw start has a request and turn id to attach to.
-    if (!turnState) return;
+    const turnState = matchingStopTurn(state, sessionId, requestedTurnId);
+    if (!turnState || !owns(turnState)) return;
     const record = payload as Record<string, unknown>;
     await ensureHookRuntime(runtimeHome);
     await adapter.recordToolEvidence({
@@ -549,14 +550,27 @@ export const runOnlyBotsClaudeCodeHookCli = async (
 		return;
 	}
 
+	// A host can compact between turns. Emit only the lifecycle boundary,
+	// never a prompt, transcript or tool evidence from an unmatched turn.
+	const compactEvent = normalizedEventName.replace(/_/g, "");
+	if ((compactEvent === "precompact" || compactEvent === "postcompact") && payloadSession &&
+	    !pickString(payload, ["turn_id", "turnId"]) && !hookTurnOwner(paths, "claude-code", payloadSession).present()) {
+		const boundary = { workspaceRoot, workspaceId, hostHome, sessionId: payloadSession };
+		if (compactEvent === "precompact") {
+			resetSessionDelivery(runtimeHome, "claude-code", { sessionId: payloadSession });
+			await adapter.compactStarted({ ...boundary, summary: "Host context compaction started" });
+		} else {
+			releaseSessionStartContext(runtimeHome, "claude-code", workspaceId);
+			await adapter.compactCompleted({ ...boundary, summary: "Host context compaction completed" });
+		}
+		return;
+	}
+
 	if (normalizedEventName === "precompact" || normalizedEventName === "pre_compact") {
-		const payloadSessionId = pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]);
-		const requestedSessionId = payloadSessionId ?? state.sessionId ?? null;
-		const requestedTurnId =
-		  pickString(payload, ["turn_id", "turnId", "event_id", "eventId", "id", "message_id", "messageId"]) ?? ownSessionTurnId(state, payloadSessionId);
-		const turnState = ownSessionTurnState(state, payloadSessionId, selectHookTurnState(state, requestedSessionId, requestedTurnId));
-		const sessionId = turnState.sessionId ?? requestedSessionId ?? buildSyntheticSessionId();
-		const turnId = turnState.turnId ?? requestedTurnId ?? null;
+		const turnState = matchingStopTurn(state, payloadSession, pickString(payload, ["turn_id", "turnId"]));
+		if (!turnState || !turnState.sessionId || !owns(turnState)) return;
+		const { sessionId, turnId } = turnState;
+		resetSessionDelivery(runtimeHome, "claude-code", { sessionId });
     const turnWorkspaceRoot = turnState.workspaceRoot;
 		const trigger = pickCompactionTrigger(payload);
 		const prompt = turnState.prompt ?? pickString(payload, ["prompt", "goal", "user_prompt", "userPrompt"]);
@@ -588,14 +602,10 @@ export const runOnlyBotsClaudeCodeHookCli = async (
 	}
 
 	if (normalizedEventName === "postcompact" || normalizedEventName === "post_compact") {
+		const turnState = matchingStopTurn(state, payloadSession, pickString(payload, ["turn_id", "turnId"]));
+		if (!turnState || !turnState.sessionId || !owns(turnState)) return;
+		const { sessionId, turnId } = turnState;
 		releaseSessionStartContext(runtimeHome, "claude-code", workspaceId);
-		const payloadSessionId = pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]);
-		const requestedSessionId = payloadSessionId ?? state.sessionId ?? null;
-		const requestedTurnId =
-		  pickString(payload, ["turn_id", "turnId", "event_id", "eventId", "id", "message_id", "messageId"]) ?? ownSessionTurnId(state, payloadSessionId);
-		const turnState = ownSessionTurnState(state, payloadSessionId, selectHookTurnState(state, requestedSessionId, requestedTurnId));
-		const sessionId = turnState.sessionId ?? requestedSessionId ?? buildSyntheticSessionId();
-		const turnId = turnState.turnId ?? requestedTurnId ?? null;
     const turnWorkspaceRoot = turnState.workspaceRoot;
 		const trigger = pickCompactionTrigger(payload);
 		const prompt = turnState.prompt ?? pickString(payload, ["prompt", "goal", "user_prompt", "userPrompt"]);
@@ -646,6 +656,15 @@ export const runOnlyBotsClaudeCodeHookCli = async (
     const hookObservedAt = nowIso();
     const turnState = selectHookTurnState(state, sessionId, turnId);
     const turnWorkspaceRoot = turnState.workspaceRoot;
+    const rememberTurn = (packId: string | null) => saveHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), {
+      sessionId, turnId, prompt, packId, workspaceRoot: turnWorkspaceRoot, workspaceId: turnState.workspaceId,
+      lastContextReadAt: hookObservedAt, updatedAt: hookObservedAt,
+    });
+    const owner = hookTurnOwner(paths, "claude-code", sessionId);
+    owner.begin(stateFile, turnId);
+    // Legacy session startup reads hosted memory synchronously. An outage
+    // must not orphan a prompt we actually observed before its Stop arrives.
+    if (!hotSyncEnabled()) rememberTurn(null);
     if (!turnState.sessionId || turnState.sessionId !== sessionId) {
       await adapter.sessionStarted({
         workspaceRoot: turnWorkspaceRoot,
@@ -669,16 +688,7 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       sessionStart: (prompt ?? "").trim() ? claimSessionStartContext(runtimeHome, "claude-code", turnState.workspaceId, sessionId) : false,
       transcript: prompt ? [{ role: "user", content: prompt }] : [],
     });
-    saveHookTurnState(stateFile, state, {
-      sessionId,
-      turnId,
-      prompt,
-      packId: prepared.packId,
-      workspaceRoot: turnWorkspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: hookObservedAt,
-      updatedAt: hookObservedAt,
-    });
+    if (owner.matches(stateFile, turnId) && (hotSyncEnabled() || prepared.packId)) rememberTurn(prepared.packId);
     if (prepared.contextText.trim().length > 0) {
       process.stdout.write(`${prepared.contextText.trim()}\n`);
     }
@@ -686,16 +696,23 @@ export const runOnlyBotsClaudeCodeHookCli = async (
   }
 
   if (normalizedEventName === "stop") {
-    const payloadSessionId = pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]);
-    const requestedSessionId = payloadSessionId ?? state.sessionId ?? null;
-    const requestedTurnId =
-      pickString(payload, ["turn_id", "turnId", "event_id", "eventId", "id", "message_id", "messageId"]) ?? ownSessionTurnId(state, payloadSessionId);
-    const turnState = ownSessionTurnState(state, payloadSessionId, selectHookTurnState(state, requestedSessionId, requestedTurnId));
+    const requestedSessionId = pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]);
+    const requestedTurnId = pickString(payload, ["turn_id", "turnId"]);
+    const turnState = matchingStopTurn(state, requestedSessionId, requestedTurnId);
+    if (!turnState || !owns(turnState)) return;
     const sessionId = turnState.sessionId ?? requestedSessionId ?? buildSyntheticSessionId();
     const turnId = turnState.turnId ?? requestedTurnId ?? buildSyntheticTurnId();
     const turnWorkspaceRoot = turnState.workspaceRoot;
     const prompt = turnState.prompt ?? null;
     const packId = turnState.packId ?? null;
+    // Stop is terminal. Consume the matched state before asynchronous delivery
+    // so a failed request cannot expose this turn to compaction or a replay.
+    hookTurnOwner(paths, "claude-code", sessionId).clear();
+    clearHookTurnState(stateFile, loadHookState(stateFile, workspaceRoot, workspaceId), sessionId, turnId, {
+      workspaceRoot: turnWorkspaceRoot,
+      workspaceId: turnState.workspaceId,
+      lastContextReadAt: turnState.lastContextReadAt,
+    });
     const failed =
       pickBoolean(payload, ["failed", "failure", "error", "is_error", "isError"]) ??
       (() => {
@@ -716,7 +733,7 @@ export const runOnlyBotsClaudeCodeHookCli = async (
         "message",
         "result",
       ]) ?? readLastAssistantMessage(
-	pickString(payload, ["transcript_path", "transcriptPath"]), sessionId
+	pickString(payload, ["transcript_path", "transcriptPath"]), sessionId, turnState.lastContextReadAt
       ) ?? "";
     const summary =
       summarySource.length > 0
@@ -785,11 +802,6 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       taskSucceeded: !failed,
       transcript,
       taskEvidence,
-    });
-    clearHookTurnState(stateFile, state, sessionId, turnId, {
-      workspaceRoot: turnWorkspaceRoot,
-      workspaceId: turnState.workspaceId,
-      lastContextReadAt: turnState.lastContextReadAt,
     });
     
     return;

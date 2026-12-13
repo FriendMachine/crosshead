@@ -3,6 +3,7 @@ import {
   readCachedArchiveRecall, writeCachedArchiveRecall,
   renderArchiveRecall, verifyArchiveRecall,
 } from "./archive-recall";
+import { captureScope, dreamCaptureDecision, sameDreamCaptureGrant, scheduledTurnOutcome, type DreamCaptureGrant } from "./dream-capture";
 import { getHotSyncManager, hotSyncEnabled, tickHotSyncManagers } from "./hot-sync-manager";
 import { encodeArchivedTurn, RECALL_TIMEOUT_MS } from "./continuity-recall";
 import { existsSync, readFileSync } from "fs";
@@ -30,7 +31,7 @@ import {
   pickHotContextValidationCommand,
 } from "./hot-context-cues";
 import { buildRuntimeBillingRemediation, formatRuntimeBillingRemediation, isBillingBlockedError } from "./billing-remediation";
-import { describeBoundedRecallFallback, describeHostedFailure, HostedOnlyBotsClient, type HostedSession } from "./hosted-client";
+import { describeBoundedRecallFallback, describeHostedFailure, HostedOnlyBotsClient, hostedSessionMatches, normalizeApiBase, type HostedSession } from "./hosted-client";
 import { isLocalOnlyRuntimeProfile, readLocalHotMemory, writeLocalHotMemory } from "./local-hot-memory";
 import { workspaceHotScope, selectWorkspaceHotState } from "./workspace-hot-memory";
 import { buildRuntimeContinuityOutcome, parseRuntimeContinuityOutcomeContent } from "./continuity-outcomes";
@@ -316,6 +317,9 @@ type RuntimeQueueItem =
       id: string;
       key: string;
       kind: "cold_batch";
+      identityScope?: string;
+      capture?: DreamCaptureGrant;
+      sealed?: boolean;
       profileName: string;
       eventId: string;
       sessionId: string | null;
@@ -346,6 +350,7 @@ type RuntimeQueueItem =
 type RuntimeQueueState = {
   items: RuntimeQueueItem[];
   processedEventIds: string[];
+  capturedTurnIds?: string[];
 };
 
 type RuntimeInboxHudProfileState = {
@@ -844,6 +849,7 @@ const normalizeQueueState = (value: unknown): RuntimeQueueState => {
   const raw = value as Record<string, unknown>;
   return {
     items: Array.isArray(raw.items) ? (raw.items as RuntimeQueueItem[]) : [],
+    ...(Array.isArray(raw.capturedTurnIds) ? { capturedTurnIds: raw.capturedTurnIds } : {}),
     processedEventIds: Array.isArray(raw.processedEventIds)
       ? (raw.processedEventIds as string[]).filter((entry) => typeof entry === "string")
       : [],
@@ -1552,18 +1558,10 @@ const shouldQueueHotWrite = (mode: RuntimeLifecycleMemoryMode, event: RuntimeLif
   );
 };
 
-const shouldQueueContinuityOutcomeEvidence = (
-  mode: RuntimeLifecycleMemoryMode,
-  profile: RuntimeLifecycleProfile,
-  event: RuntimeLifecycleEvent
-): boolean => {
-  if (!profile.features.coldSync) {
-    return false;
-  }
-  if (mode !== "assist" && mode !== "auto") {
-    return false;
-  }
-  return buildContinuityOutcomeColdItem(event) !== null;
+// Cold ingest bills one credit per started KiB of the serialized item list.
+const fitsColdBudget = (items: RuntimeColdBatchItem[], governor: ContinuityGovernorState): boolean => {
+  const { maxColdItemsPerBatch, maxBudgetSats } = governor.effectivePolicy.governance.budgetCeilings;
+  return items.length <= maxColdItemsPerBatch && Buffer.byteLength(JSON.stringify(items)) <= maxBudgetSats * 1024;
 };
 
 const shouldQueueColdBatch = (
@@ -1583,6 +1581,10 @@ const shouldQueueColdBatch = (
   }
   return false;
 };
+
+class ColdDispatchCanceled extends Error {
+  constructor(readonly paused: boolean) { super("Cold upload approval changed during authentication."); }
+}
 
 export class RuntimeLifecycleManager {
   private readonly recentDecisionPaths = new Map<string, string[]>();
@@ -2015,7 +2017,7 @@ export class RuntimeLifecycleManager {
               );
             }
           }
-        } else {
+	} else if (profile.memoryMode === "manual" || profile.memoryMode === "off") {
           actions.push(
             this.recordAction({
               eventId: event.eventId,
@@ -2246,12 +2248,41 @@ export class RuntimeLifecycleManager {
       }
 
       const transcriptColdBatchItems = buildColdBatchItems(event);
-      const transcriptColdBatchAllowedByMode = shouldQueueColdBatch(profile.memoryMode, profile, event);
-      const continuityOutcomeItem = buildContinuityOutcomeColdItem(event);
-      const continuityOutcomeAllowedByMode =
-        continuityOutcomeItem !== null && shouldQueueContinuityOutcomeEvidence(profile.memoryMode, profile, event);
-      const continuityOutcomeItems = continuityOutcomeAllowedByMode && continuityOutcomeItem ? [continuityOutcomeItem] : [];
-      const wantsTranscriptColdBatch = transcriptColdBatchAllowedByMode && transcriptColdBatchItems.length > 0;
+      const scope = mergeAllowedScopeWithGovernor(event.payload.allowedScope ?? event.payload.allowed_scope, continuity.memoryScope);
+      const coldAllowed = !continuity.invalidConfiguration && !localOnlyProfile && profile.features.coldSync && scope.includeColdMemory &&
+	policy.governance.budgetCeilings.maxBudgetSats > 0;
+      const continuityOutcomeItems: RuntimeColdBatchItem[] = [];
+      let capture: DreamCaptureGrant | undefined;
+      let capturedTurnId: string | undefined;
+      let duplicateTurn = false;
+      let captureSkip: string | null = null;
+      if (hotSyncEnabled() && (event.type === "turn.completed" || event.type === "turn.failed")) {
+	const decision = dreamCaptureDecision(this.deps.paths.state, profile, event.workspaceId, continuity,
+	  request.payload?.allowColdSync === true || request.payload?.allow_cold_sync === true);
+	if (!decision.grant || !scope.includeHotMemory || !scope.includeWarmMemory || !scope.includeColdMemory) {
+	  captureSkip = decision.grant ? "The turn excludes hot, warm or cold memory." : decision.reason;
+	} else {
+	  // Never recover paid evidence from the historical event log. The
+	  // current callback must supply the goal and summary itself.
+	  const outcome = scheduledTurnOutcome({ ...event, payload: request.payload ?? {} }, getHotSyncManager({
+	    stateDir: this.deps.paths.state, origin: profile.apiBase, npub: profile.npub, nsec: secret.nsec, profileName,
+	  }));
+	  if (!outcome) {
+	    captureSkip = "A completed turn needs session and turn IDs, a goal and a substantive summary.";
+	  } else if (state.capturedTurnIds?.includes(outcome.dedupeKey)) {
+	    duplicateTurn = true;
+	    captureSkip = "This turn already supplied evidence for scheduled reflection.";
+	  } else {
+	    capture = decision.grant;
+	    capturedTurnId = outcome.dedupeKey;
+	    continuityOutcomeItems.push({ role: "system", timestamp: outcome.occurredAt, content: JSON.stringify(outcome) });
+	  }
+	}
+      } else if (!hotSyncEnabled() && coldAllowed && (profile.memoryMode === "assist" || profile.memoryMode === "auto")) {
+	const item = buildContinuityOutcomeColdItem(event);
+	if (item) continuityOutcomeItems.push(item);
+      }
+      const wantsTranscriptColdBatch = coldAllowed && !duplicateTurn && shouldQueueColdBatch(profile.memoryMode, profile, event);
       const wantsContinuityOutcomeBatch = continuityOutcomeItems.length > 0;
 
       if (wantsTranscriptColdBatch || wantsContinuityOutcomeBatch) {
@@ -2316,9 +2347,22 @@ export class RuntimeLifecycleManager {
             }
           }
 
+	  if (capturedTurnId) {
+	    if (fitsColdBudget([...continuityOutcomeItems, ...queuedTranscriptItems], continuity)) {
+	      state.capturedTurnIds = [...(state.capturedTurnIds ?? []), capturedTurnId].slice(-MAX_TRACKED_EVENT_IDS);
+	    } else {
+	      captureSkip = "The cold batch has no budget for additional dream evidence.";
+	      continuityOutcomeItems.length = 0;
+	      capture = undefined;
+	    }
+	  }
           const finalColdBatchItems = [...continuityOutcomeItems, ...queuedTranscriptItems];
+	  if (finalColdBatchItems.length && !fitsColdBudget(finalColdBatchItems, continuity)) {
+	    captureSkip = "Cold batch exceeds this workspace's budget.";
+	    finalColdBatchItems.length = 0;
+	  }
           if (finalColdBatchItems.length > 0) {
-            const queued = this.enqueueColdBatch(state, event, finalColdBatchItems);
+	    const queued = this.enqueueColdBatch(state, event, finalColdBatchItems, continuity, captureScope(profile, event.workspaceId ?? ""), capture);
             const reason = continuityOutcomeItems.length > 0
               ? transcriptDecisionReason && queuedTranscriptItems.length > 0
                 ? `${transcriptDecisionReason}; included structured continuity outcome evidence`
@@ -2345,7 +2389,7 @@ export class RuntimeLifecycleManager {
             );
           }
         }
-      } else if (transcriptColdBatchItems.length > 0 && profile.memoryMode !== "off" && profile.memoryMode !== "manual") {
+      } else if (!captureSkip && transcriptColdBatchItems.length > 0 && profile.memoryMode !== "off" && profile.memoryMode !== "manual") {
         actions.push(
           this.recordAction({
             eventId: event.eventId,
@@ -2360,6 +2404,12 @@ export class RuntimeLifecycleManager {
         );
       }
 
+      if (captureSkip && !continuity.paused && (profile.memoryMode === "assist" || profile.memoryMode === "auto")) {
+	actions.push(this.recordAction({
+	  eventId: event.eventId, profileName, type: "context_reflect", status: "skipped", mode: profile.memoryMode,
+	  reason: captureSkip, queueItemId: null, details: { type: event.type, scheduled: true },
+	}));
+      }
       state.processedEventIds = [...state.processedEventIds, event.eventId].slice(-MAX_TRACKED_EVENT_IDS);
       this.saveQueueState(state);
       const processedState = hotSyncEnabled() ? state : await this.processDueItems(state, false);
@@ -2579,6 +2629,7 @@ export class RuntimeLifecycleManager {
   }
 
   private async flushDetachedQueue(force: boolean): Promise<void> {
+    const freshlySealed = new Set<string>();
     const claimed = await this.withLock(async () => {
       if (this.deps.loadContinuityGovernorState().paused) return null;
       const state = this.loadQueueState();
@@ -2592,6 +2643,15 @@ export class RuntimeLifecycleManager {
 				}
 				return !this.claimedQueueItems.has(item.id) && (force || Date.parse(item.availableAt) <= now);
       });
+      // A lost acknowledgment followed by a daemon crash must retry the same
+      // paid request. Seal the body on disk before releasing the lifecycle lock.
+      for (const item of items) {
+	if (item.kind === "cold_batch" && item.identityScope && !item.sealed) {
+	  item.sealed = true;
+	  freshlySealed.add(item.id);
+	}
+      }
+      if (freshlySealed.size) this.saveQueueState(state);
       for (const item of items) this.claimedQueueItems.add(item.id);
       return structuredClone({ items, processedEventIds: [] }) as RuntimeQueueState;
     });
@@ -2601,7 +2661,7 @@ export class RuntimeLifecycleManager {
     try {
       // These awaits never own the local lifecycle mutation lock. Claimed items
       // remain durable, and new captures coalesce only into unclaimed items.
-      const processed = await this.processDueItems(claimed, true, false);
+      const processed = await this.processDueItems(claimed, true, false, freshlySealed);
       const remaining = new Map(processed.items.map(item => [item.id, item]));
       await this.withLock(async () => {
 				const current = this.loadQueueState();
@@ -3167,19 +3227,25 @@ export class RuntimeLifecycleManager {
     };
   }
 
-  private buildClient(profile: RuntimeLifecycleProfile, secret: RuntimeLifecycleSecret): HostedOnlyBotsClient {
+  private buildClient(profile: RuntimeLifecycleProfile, secret: RuntimeLifecycleSecret, beforeColdIngest?: () => void): HostedOnlyBotsClient {
     return new HostedOnlyBotsClient({
+      beforeColdIngest,
       apiBase: profile.apiBase,
       npub: profile.npub,
       nsec: secret.nsec,
-      session: secret.session,
+      session: hostedSessionMatches(secret.session, profile.npub, normalizeApiBase(profile.apiBase).serviceBaseUrl) ? secret.session : null,
     });
   }
 
   private persistClientSession(profileName: string, secret: RuntimeLifecycleSecret, client: HostedOnlyBotsClient): void {
+    const current = this.deps.loadProfile(profileName);
+    const saved = this.deps.loadSecret(profileName);
+    const session = client.session();
+    if (!current || saved?.nsec !== secret.nsec || saved.session?.sessionToken !== secret.session?.sessionToken ||
+	!hostedSessionMatches(session, current.npub, normalizeApiBase(current.apiBase).serviceBaseUrl)) return;
     this.deps.saveSecret(profileName, {
-      ...secret,
-      session: client.session(),
+      ...saved,
+      session,
     });
   }
 
@@ -3279,13 +3345,20 @@ export class RuntimeLifecycleManager {
   private enqueueColdBatch(
     state: RuntimeQueueState,
     event: RuntimeLifecycleEvent,
-    items: RuntimeColdBatchItem[]
+    items: RuntimeColdBatchItem[],
+    governor: ContinuityGovernorState,
+    identityScope: string,
+    capture?: DreamCaptureGrant
   ): Extract<RuntimeQueueItem, { kind: "cold_batch" }> {
     const key = `cold:${event.profileName}:${event.sessionId ?? event.workspaceId ?? "global"}`;
     const now = this.now();
     const dueAt = new Date(now.getTime() + this.coldBatchWindowMs).toISOString();
     const existing = state.items.find(
-      (item): item is Extract<RuntimeQueueItem, { kind: "cold_batch" }> => item.kind === "cold_batch" && item.key === key && !this.claimedQueueItems.has(item.id)
+      (item): item is Extract<RuntimeQueueItem, { kind: "cold_batch" }> =>
+	item.kind === "cold_batch" && item.key === key && !this.claimedQueueItems.has(item.id) &&
+	item.attempts === 0 && !item.sealed && item.workspaceId === event.workspaceId &&
+	item.identityScope === identityScope && sameDreamCaptureGrant(item.capture, capture) &&
+	fitsColdBudget([...item.payload.items, ...items], governor)
     );
     if (existing) {
       existing.eventId = event.eventId;
@@ -3299,6 +3372,8 @@ export class RuntimeLifecycleManager {
       id: randomUUID(),
       key,
       kind: "cold_batch",
+      identityScope,
+      capture,
       profileName: event.profileName,
       eventId: event.eventId,
       sessionId: event.sessionId,
@@ -3338,7 +3413,9 @@ export class RuntimeLifecycleManager {
     return item;
   }
 
-  private async processDueItems(state: RuntimeQueueState, force: boolean, persistState = true): Promise<RuntimeQueueState> {
+  private async processDueItems(
+    state: RuntimeQueueState, force: boolean, persistState = true, freshlySealed?: ReadonlySet<string>
+  ): Promise<RuntimeQueueState> {
     const continuity = this.deps.loadContinuityGovernorState();
     if (continuity.paused) {
       if (persistState) this.saveQueueState(state);
@@ -3353,6 +3430,56 @@ export class RuntimeLifecycleManager {
 
     for (const item of ready) {
       if (this.deps.loadContinuityGovernorState().paused) { remaining.push(item); continue; }
+      if (item.kind === "cold_batch" && !item.identityScope) {
+	// Pre-upgrade retries contain a mutable profile name only. Preserve
+	// them locally before removing them from the outgoing queue. A crash
+	// between writes repeats the same durable write, never an upload.
+	const name = "held-cold-" + createHash("sha256").update(JSON.stringify(item)).digest("hex") + ".json";
+	try {
+	  writeDurableJsonFile(path.join(this.deps.paths.state, name), item);
+	} catch {
+	  remaining.push(item);
+	  this.deps.writeLog("cold_batch_hold_failed", { queueItemId: item.id });
+	  continue;
+	}
+	this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
+	  status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
+	  reason: "Held pre-upgrade cold upload locally because its original identity is unknown.", details: { file: name } });
+	continue;
+      }
+      if (item.kind === "cold_batch") {
+	const profile = this.queueProfile(item.profileName);
+	const governor = this.deps.loadContinuityGovernorState();
+	if (!profile || captureScope(profile, item.workspaceId ?? "") !== item.identityScope ||
+	    !profile.features.coldSync || !["assist", "auto"].includes(profile.memoryMode) ||
+	    governor.invalidConfiguration || !governor.memoryScope.includeColdMemory ||
+	    !fitsColdBudget(item.payload.items, governor)) {
+	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
+	    status: "skipped", mode: profile?.memoryMode ?? "off", queueItemId: item.id,
+	    reason: "Canceled queued cold upload because the identity, profile or policy changed.", details: {} });
+	  continue;
+	}
+      }
+      if (item.kind === "cold_batch" && item.capture) {
+	const profile = this.queueProfile(item.profileName);
+	const governor = this.deps.loadContinuityGovernorState();
+	const current = profile && dreamCaptureDecision(this.deps.paths.state, profile, item.workspaceId, governor, item.capture.explicit);
+	if (!sameDreamCaptureGrant(current?.grant, item.capture) || !fitsColdBudget(item.payload.items, governor)) {
+	  this.recordAction({
+	    eventId: item.eventId, profileName: item.profileName, type: "cold_batch", status: "skipped",
+	    mode: profile?.memoryMode ?? "off", queueItemId: item.id,
+	    reason: "Canceled queued dream evidence because the profile, approval or policy changed.", details: {},
+	  });
+	  // Preserve independently authorized archives only before the first
+	  // attempt. A paid retry must never change its original request body.
+	  if (governor.invalidConfiguration || !freshlySealed?.has(item.id) || !profile || !item.workspaceId || item.attempts || !profile.features.coldSync ||
+	      captureScope(profile, item.workspaceId) !== item.capture.scope || profile.memoryMode !== item.capture.mode ||
+	      !governor.memoryScope.includeColdMemory || governor.effectivePolicy.memory.writeThreshold !== "auto") continue;
+	  item.payload.items = item.payload.items.filter(entry => !isPackBoundContinuityOutcomeItem(entry));
+	  delete item.capture;
+	  if (!item.payload.items.length || !fitsColdBudget(item.payload.items, governor)) continue;
+	}
+      }
       try {
         const result = await this.processQueueItem(item);
         const warmDecision =
@@ -3396,6 +3523,13 @@ export class RuntimeLifecycleManager {
         this.markSuccess();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+	if (error instanceof ColdDispatchCanceled) {
+	  if (error.paused) remaining.push(item);
+	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
+	    status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
+	    reason: error.message, details: {} });
+	  continue;
+	}
         const attempts = item.attempts + 1;
         if (item.kind === "cold_batch" && isUnknownOrForeignContextPackError(message)) {
           const retryableItems = item.payload.items.filter((coldItem) => !isPackBoundContinuityOutcomeItem(coldItem));
@@ -3508,7 +3642,24 @@ export class RuntimeLifecycleManager {
       }
       return null;
     }
-    const client = this.buildClient(profile, secret);
+    // Authentication may have waited on the network. Check the actual
+    // destination and live policy again immediately before the paid POST.
+    const verifyCold = () => {
+      if (item.kind !== "cold_batch") return;
+      if (!item.identityScope) throw new ColdDispatchCanceled(false);
+      const current = this.queueProfile(item.profileName);
+      const governor = this.deps.loadContinuityGovernorState();
+      if (governor.paused) throw new ColdDispatchCanceled(true);
+      if (!current || captureScope(profile, item.workspaceId ?? "") !== item.identityScope ||
+	  captureScope(current, item.workspaceId ?? "") !== item.identityScope ||
+	  this.deps.loadSecret(item.profileName)?.nsec !== secret.nsec ||
+	  !current.features.coldSync || !["assist", "auto"].includes(current.memoryMode) ||
+	  governor.invalidConfiguration || !governor.memoryScope.includeColdMemory ||
+	  !fitsColdBudget(item.payload.items, governor) ||
+	  (item.capture && !sameDreamCaptureGrant(item.capture, dreamCaptureDecision(this.deps.paths.state,
+	    current, item.workspaceId, governor, item.capture.explicit).grant))) throw new ColdDispatchCanceled(false);
+    };
+    const client = this.buildClient(profile, secret, verifyCold);
     if (item.kind === "hot_write") {
       const partition = workspaceHotScope(item.payload.scope, item.workspaceId);
       if (partition !== item.payload.scope) await client.writeHotMemory(JSON.stringify(item.payload.hotState, null, 2), partition);

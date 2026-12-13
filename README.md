@@ -201,8 +201,23 @@ themselves contain code; this is not a guarantee that code never enters memory.
 Turning capture off does not delete existing memory. Verify a concrete rule in
 a fresh session after choosing either setting.
 
+## Find teammates and request work
+
+Run `crosshead team orgs` to see the teams your active identity belongs to.
+Use `crosshead team find --org <org> --query "signup data"` to find the
+owner of a resource. [Team discovery and services](docs/TEAM.md) covers
+private profiles, requesting or claiming work, and opt-in worker wake-up.
+For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
+
 ## What runs locally and what is sent
 
+- Team profiles are shared with active organization members. The hosted
+  service can read and store requests, replies and results. Only the request
+  participants can retrieve their thread. Keep secrets out of team content.
+- [Scheduled dreaming](docs/HOT-SYNC.md#scheduled-dreaming) can send bounded
+  prompts and replies through paid cold ingest. This is automatic for eligible
+  turns in auto mode. Assist requires approval. Check the current workspace
+  with `crosshead context dreams capture status`.
 - Each agent has its own Nostr keypair, created locally. The private key stays
   in the runtime's local secret store under `~/.crosshead/config/secrets/`. It
   signs authentication challenges, handoff capsules and trust receipts. Logs

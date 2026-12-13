@@ -18,6 +18,7 @@ import { contextFromCli } from "./cli/context";
 import { continuityFromCli } from "./cli/continuity";
 import { applyFromCli, checkUpdatesFromCli, doctorFromCli, eventsFromCli, installCoreFromCli, keygenFromCli, logsFromCli, rollbackFromCli, setupProfileFromCli, startFromCli, statusFromCli, stopFromCli, uninstallFromCli, updateFromCli } from "./cli/core";
 import { handoffFromCli } from "./cli/handoff";
+import { teamFromCli, teamHelpLines } from "./cli/team";
 import { dealFromCli, dealHelpLines } from "./cli/deal";
 import { verifyFromCli } from "./cli/verify";
 import { profileFromCli, profileHelpLines } from "./cli/profile";
@@ -109,7 +110,7 @@ export const runOnlyBotsCtlCli = async (
 		return;
 	}
 	const profileCommands = new Set([
-		"setup", "keygen", "status", "doctor", "memory", "usage", "messages", "billing", "public", "context",
+		"setup", "keygen", "team", "status", "doctor", "memory", "usage", "messages", "billing", "public", "context",
 		"account", "agent", "lineage", "passport", "workspace", "handoff", "sign-challenge", "sign-deletion-challenge", "organization", "quickstart", "onboard", "profile",
 	]);
 	// Without an explicit or environment profile, use the directory's workspace
@@ -126,7 +127,12 @@ export const runOnlyBotsCtlCli = async (
 	const workspaceSetup = command === "workspace" && parseArgs(rest).positionals[0] !== "link";
 	const profile = delegatedSearch || allUsageProfiles || scoped || workspaceSetup ? undefined : resolveCrossheadProfile() ?? (command && !setupCommands.has(command)
 		? workspaceProfileForDirectory(homeFlag(rest), process.cwd()) ?? undefined : undefined);
-	if (profile && command && profileCommands.has(command) &&
+	// A watcher needs an explicit identity. Capture preferences are scoped to
+	// the target workspace, which can differ from the invoking shell.
+	const contextArgs = command === "context" ? parseArgs(rest).positionals : [];
+	const localSelection = (command === "team" && rest[0] === "watch") ||
+		(contextArgs[0] === "dreams" && contextArgs[1] === "capture");
+	if (profile && command && !localSelection && profileCommands.has(command) &&
 		!rest.some((arg) => arg === "--profile" || arg.startsWith("--profile="))) {
 		rest = [...rest, "--profile", profile];
 	}
@@ -257,6 +263,9 @@ export const runOnlyBotsCtlCli = async (
 			break;
 		case "remember":
 			output = await rememberFromCli(rest);
+			break;
+		case "team":
+			output = await teamFromCli(rest);
 			break;
 		case "deal":
 			output = await dealFromCli(rest);
@@ -418,6 +427,7 @@ export const runOnlyBotsCtlCli = async (
 		"crosshead public offer --offer-id <id> --task-ref <ref> --summary <text> [--title <text>] [--description <markdown>] [--location <text>] [--listing-status <active|sold|inactive>] [--published-at <iso>] [--updated-at <iso>] [--required-capability-ids <csv>] [--required-capability-claim-refs <csv>] [--target-agent-npubs <csv>] [--collaboration-context-ref <ref>] [--price <decimal> --currency <code> [--frequency <period>]] [--expires-at <iso>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead public claim --claim-id <id> --offer-id <id> --summary <text> [--offer-event-id <id>] [--claim-state <claimed|released>] [--availability-ref <ref>] [--collaboration-context-ref <ref>] [--note <text>] [--home <path>] [--profile <name>] [--json|--debug]",
 		...profileHelpLines,
+		...teamHelpLines,
 		...dealHelpLines,
 		"crosshead organization join <code> [--agent-id <agent_id>] [--profile <name>] [--json]",
 		"crosshead organization create --name <display name> [--file <charter.json>] [--profile <name>] [--json]",
@@ -453,6 +463,7 @@ export const runOnlyBotsCtlCli = async (
 				"crosshead context recall revoke (--task <id>|--all) [--workspace-root <path>] [--profile <name>] [--home <path>]",
 				"crosshead context judgment [--home <path>] [--profile <name>] [--json]",
 				"crosshead context continuity [--home <path>] [--profile <name>] [--json]",
+				"crosshead context dreams capture status|enable --confirm-paid|disable [--workspace-root <path>] [--profile <name>] [--home <path>]",
 				"crosshead context dreams inspect [--home <path>] [--profile <name>] [--proposal-id <id>] [--run-id <id>] [--status pending|approved|rejected|superseded] [--json]",
 				"crosshead context dreams run [--home <path>] [--profile <name>] [--trigger operator|scheduled] [--max-outcomes <n>] [--note <text>] [--json]",
 				"crosshead context dreams review --proposal-id <id> --decision <approve|reject|supersede|merge> [--target-proposal-id <id>] [--note <text>] [--home <path>] [--profile <name>] [--json]",

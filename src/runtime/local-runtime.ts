@@ -6,6 +6,7 @@ import {
   archiveRecallIsIncomplete, getArchiveRecallPreview, listArchiveRecallApprovals, readArchiveRecallSnapshot,
   recordArchiveRecallPreview, revokeArchiveRecall, type ArchiveRecallHost,
 } from "./archive-recall";
+import { TeamProfileChanged } from "./team-worker";
 import { startTokenUsageSync } from "./token-usage-sync";
 import { parsePrivateMemoryErasureChallenge, signPrivateMemoryErasureChallenge } from "./erasure-proof";
 import { closesLessonAccess, lessonControl } from "./project-lessons";
@@ -2803,6 +2804,31 @@ export class OnlyBotsLocalRuntimeDaemon {
 	async getAccountLinkStatus(requestId: string, pollSecret: string, profileName?: string): Promise<AccountLinkStatus> {
 		const { client } = await this.withProfileBody({ profileName });
 		return client.getAccountLinkStatus(requestId, pollSecret);
+	}
+
+	/** Keep a watcher bound to one identity and origin for its entire lifetime. */
+	async teamSession(profileName?: string): Promise<{ call: import("./team-worker").TeamCall; binding: string }> {
+		const name = profileName ?? loadRuntimeConfig(this.paths).defaultProfile;
+		if (!name) throw new Error("A hosted profile is required");
+		const { profile, secret, client } = this.loadProfileClient(name);
+		if (isLocalOnlyRuntimeProfile(profile)) throw new Error("A hosted profile is required");
+		if (!hostedSessionMatches(client.session(), profile.npub, normalizeApiBase(profile.apiBase).serviceBaseUrl))
+			client.setSession(null);
+		const check = () => {
+			const current = loadProfile(this.paths, name);
+			if (current?.npub !== profile.npub || current.apiBase !== profile.apiBase || loadSecret(this.paths, name)?.nsec !== secret.nsec)
+				throw new TeamProfileChanged("Team profile changed. Restart with the intended identity.");
+		};
+		const binding = createHash("sha256").update(JSON.stringify([name, profile.npub, client.apiBaseUrl])).digest("hex");
+		const call: import("./team-worker").TeamCall = async body => {
+			check();
+			const previous = client.session();
+			const result = await client.team(body);
+			check();
+			if (client.session() !== previous) await this.persistSession(name, secret, client);
+			return result;
+		};
+		return { call, binding };
 	}
 
 	async joinOrganization(request: { code: string; agentId?: string }, profileName?: string): Promise<Record<string, unknown>> {

@@ -15,8 +15,8 @@ export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 export const AUTO_UPDATE_FAILED_RETRY_MS = 30 * 60 * 1000;
 const DAEMON_POLL_MS = 5 * 60 * 1000;
 
-/** Hook state lives in the two unscoped files and, for workspace bindings (the
- * quickstart default), in state/workspace-hooks/<binding>/<root-hash>.json. */
+/** Scan identity-scoped state for global and workspace bindings, plus the
+ * legacy unscoped files for turns started before upgrading. */
 const hookStateFiles = (paths: RuntimePaths): string[] => {
 	const files = ["codex-hook.json", "claude-code-hook.json"].map(name => path.join(paths.state, name));
 	const scopedRoot = path.join(paths.state, "workspace-hooks");
