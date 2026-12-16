@@ -208,6 +208,13 @@ const buildIdempotencyKey = (operationId: string, body: unknown): string => {
   return `${operationId}-${digest}`;
 };
 
+function retryAfterMs(header: string | null): number {
+  if (!header) return 0;
+  const seconds = Number(header);
+  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(delay) && delay > 0 ? delay : 0;
+}
+
 const readBoundedJson = async <T>(response: Response, maxBytes = MAX_JSON_RESPONSE_BYTES): Promise<T> => {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) throw new Error("Hosted API response exceeds the size limit");
@@ -425,6 +432,7 @@ export class HostedOnlyBotsClient {
       nsec: string;
       session?: HostedSession | null;
       beforeColdIngest?: () => void;
+      beforeWarmCommit?: () => void;
     }
   ) {
     const normalized = normalizeApiBase(config.apiBase);
@@ -562,18 +570,20 @@ export class HostedOnlyBotsClient {
       redirect: "error",
       signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     });
-    const data = response.status === 304 ? undefined as T : await readBoundedJson<T>(response);
     const expected = options.expectedStatuses ?? [200];
     if (!expected.includes(response.status)) {
-      const error = extractHostedError(data);
+      // A proxy can throttle a request with an empty or non-JSON response.
+      // Preserve the status and Retry-After even without structured details.
+      const error = extractHostedError(await readBoundedJson(response).catch(() => null));
       throw new HostedOnlyBotsRequestError({
 				status: response.status,
-				retryAfterMs: Math.max(0, Number(response.headers.get("retry-after")) * 1000 || Date.parse(response.headers.get("retry-after") ?? "") - Date.now() || 0),
+				retryAfterMs: retryAfterMs(response.headers.get("retry-after")),
 				code: error.code,
 				details: error.details,
 				message: error.message ?? `Hosted API request failed with ${response.status}`,
       });
     }
+    const data = response.status === 304 ? undefined as T : await readBoundedJson<T>(response);
     return { status: response.status, data };
   }
 
@@ -1415,6 +1425,7 @@ export class HostedOnlyBotsClient {
 
   async createWarmMemory(body: Record<string, unknown>, idempotencyKey?: string): Promise<Record<string, unknown>> {
     await this.ensureSession();
+    this.config.beforeWarmCommit?.();
     const response = await this.request<Record<string, unknown>>("/memory/warm", {
       method: "POST",
       body,

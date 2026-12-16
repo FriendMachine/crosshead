@@ -7,7 +7,8 @@ import { AUTO_UPDATE_IDLE_MS, AUTO_UPDATE_TURN_MAX_MS, hostHooksRunning, hostTur
 import { rollbackFromCli, updateFromCli } from "../../src/runtime/cli/core";
 import { fetchRuntimeReleaseArtifact, inspectInstalledRuntimeRelease, isAllowedRuntimeReleaseUrl, parseWrapperScriptTarget, resolveReleaseUpdateBaseUrl, updateManagedRuntimeRelease, runRuntimeInstallCommand } from "../../src/runtime/local-runtime";
 import { shellQuote } from "../../src/runtime/adapter-utils";
-import { ensureRuntimeHomeLayout, writeJsonFile } from "../../src/runtime/runtime-persistence";
+import { ensureRuntimeHomeLayout, profileFile, writeJsonFile } from "../../src/runtime/runtime-persistence";
+import { uploadAccountKey } from "../../src/runtime/upload-retry";
 
 const setup = () => {
 	const home = mkdtempSync(path.join(os.tmpdir(), "ob-auto-update-"));
@@ -391,6 +392,37 @@ describe("published runtime automatic updates", () => {
 		deps.now = () => Date.now() + AUTO_UPDATE_IDLE_MS + 1000;
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
 		expect(readFileSync(file, "utf8")).toBe(before);
+	});
+	it("permits idle updates during a durable billing pause and defers if it expires before apply", async () => {
+		const { home, p, deps } = autoSetup();
+		const profile = { apiBase: "https://crosshead.sh", npub: "fixture", name: "first" };
+		writeJsonFile(profileFile(p, profile.name), profile);
+		const now = Date.now();
+		deps.now = () => now;
+		const item = { kind: "cold_batch", profileName: profile.name, identityScope: "fixture" };
+		const uploadPauses = { [uploadAccountKey(profile)]: { reason: "funding", until: now + 300_000 } };
+		const queue = path.join(p.state, "queue.json");
+		writeJsonFile(queue, { items: [item, { kind: "hot_write" }], uploadPauses });
+		expect(idleUpdateCheckDue(p, now)).toBe(false);
+		await maintainRuntimeBeforeLaunch(home, 2000, deps);
+		expect(deps.inspect).not.toHaveBeenCalled();
+		writeJsonFile(queue, { items: [item], uploadPauses });
+		expect(idleUpdateCheckDue(p, now)).toBe(true);
+		await maintainRuntimeBeforeLaunch(home, 2000, deps);
+		expect(deps.update).toHaveBeenCalledOnce();
+		deps.now = () => now + 300_000;
+		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow("A host became active");
+		expect(JSON.parse(readFileSync(queue, "utf8")).items).toEqual([item]);
+	});
+	it("defers updates without breaking a host launch when a queued profile is invalid", async () => {
+		const { home, p, deps } = autoSetup();
+		writeJsonFile(profileFile(p, "first"), { name: "first", apiBase: "invalid", npub: "fixture" });
+		writeJsonFile(path.join(p.state, "queue.json"), {
+			items: [{ kind: "warm_commit", identityScope: "fixture", profileName: "first" }], uploadPauses: {},
+		});
+		expect(idleUpdateCheckDue(p, deps.now())).toBe(false);
+		await expect(maintainRuntimeBeforeLaunch(home, 2000, deps)).resolves.toBe("");
+		expect(deps.inspect).not.toHaveBeenCalled();
 	});
 	it("waits for queued writes even when the interrupted host has exited", async () => {
 		const { home, p, deps } = autoSetup();

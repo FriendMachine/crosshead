@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "fs";
 import path from "path";
 import { execFileSync, spawn } from "child_process";
-import { writeJsonFile, type RuntimePaths } from "./runtime-persistence";
+import { loadProfile, writeJsonFile, type RuntimePaths } from "./runtime-persistence";
+import { uploadAccountKey } from "./upload-retry";
 
 /** Automatic updates wait until every host has been quiet this long. Open but
  * idle sessions do not block an update: their next hook runs the new release
@@ -116,6 +117,28 @@ export const daemonRunsOrganizationalWorker = (paths: RuntimePaths): boolean => 
 	try { return Boolean(readJson(path.join(paths.state, "daemon.json")).organizationalWorkerConfigPath); } catch { return false; }
 };
 
+/** A durable billing pause may outlast many releases. Only a queue made
+ * entirely of such paused writes is idle. Recheck before installing too. */
+export const queueBlocksUpdate = (paths: RuntimePaths, now: number): boolean => {
+	try {
+		const file = path.join(paths.state, "queue.json");
+		if (!existsSync(file)) return false;
+		const { items, uploadPauses } = readJson(file);
+		if (!Array.isArray(items)) return true;
+		const paused = new Set<string>();
+		for (const item of items) {
+			if (!item?.identityScope || !item.profileName || !["cold_batch", "warm_commit"].includes(item.kind)) return true;
+			if (paused.has(item.profileName)) continue;
+			const profile = loadProfile(paths, item.profileName);
+			if (!profile) return true;
+			const pause = uploadPauses?.[uploadAccountKey(profile)];
+			if (!["funding", "policy"].includes(pause?.reason) || !Number.isFinite(pause.until) || pause.until <= now) return true;
+			paused.add(item.profileName);
+		}
+		return false;
+	} catch { return true; } // Unreadable queue or profile: defer the update and let the host start.
+};
+
 /** Cheap in-process gate for the daemon: no network, no child process. The
  * spawned updater repeats every check while holding the update lock. */
 export const idleUpdateCheckDue = (paths: RuntimePaths, now = Date.now()): boolean => {
@@ -123,8 +146,7 @@ export const idleUpdateCheckDue = (paths: RuntimePaths, now = Date.now()): boole
 	try {
 		const policyFile = path.join(paths.config, "updates.json");
 		if (existsSync(policyFile) && readJson(policyFile).mode !== "auto") return false;
-		const queueFile = path.join(paths.state, "queue.json");
-		if (existsSync(queueFile) && (readJson(queueFile).items ?? []).length > 0) return false;
+		if (queueBlocksUpdate(paths, now)) return false;
 		const stateFile = path.join(paths.state, "release-update.json");
 		const state = existsSync(stateFile) ? readJson(stateFile) : {};
 		const wait = state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS;

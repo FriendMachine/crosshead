@@ -4,6 +4,7 @@ import {
   renderArchiveRecall, verifyArchiveRecall,
 } from "./archive-recall";
 import { captureScope, dreamCaptureDecision, sameDreamCaptureGrant, scheduledTurnOutcome, type DreamCaptureGrant } from "./dream-capture";
+import { UploadRetry, type UploadPauses } from "./upload-retry";
 import { getHotSyncManager, hotSyncEnabled, tickHotSyncManagers } from "./hot-sync-manager";
 import { encodeArchivedTurn, RECALL_TIMEOUT_MS } from "./continuity-recall";
 import { existsSync, readFileSync } from "fs";
@@ -335,6 +336,9 @@ type RuntimeQueueItem =
       id: string;
       key: string;
       kind: "warm_commit";
+      identityScope?: string;
+      explicitApproval?: boolean;
+      committedCount?: number;
       profileName: string;
       eventId: string;
       sessionId: string | null;
@@ -349,6 +353,7 @@ type RuntimeQueueItem =
 
 type RuntimeQueueState = {
   items: RuntimeQueueItem[];
+  uploadPauses: UploadPauses;
   processedEventIds: string[];
   capturedTurnIds?: string[];
 };
@@ -844,10 +849,11 @@ const parseDreamReviewHud = (
 
 const normalizeQueueState = (value: unknown): RuntimeQueueState => {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { items: [], processedEventIds: [] };
+    return { items: [], processedEventIds: [], uploadPauses: {} };
   }
   const raw = value as Record<string, unknown>;
   return {
+    uploadPauses: (asRecord(raw.uploadPauses) ?? {}) as UploadPauses,
     items: Array.isArray(raw.items) ? (raw.items as RuntimeQueueItem[]) : [],
     ...(Array.isArray(raw.capturedTurnIds) ? { capturedTurnIds: raw.capturedTurnIds } : {}),
     processedEventIds: Array.isArray(raw.processedEventIds)
@@ -1582,8 +1588,8 @@ const shouldQueueColdBatch = (
   return false;
 };
 
-class ColdDispatchCanceled extends Error {
-  constructor(readonly paused: boolean) { super("Cold upload approval changed during authentication."); }
+class UploadDispatchCanceled extends Error {
+  constructor(readonly paused: boolean) { super("Upload approval changed during authentication."); }
 }
 
 export class RuntimeLifecycleManager {
@@ -2205,7 +2211,7 @@ export class RuntimeLifecycleManager {
               committedCount: committedWarmWrites,
             });
             if (policyDecision.commit) {
-              const queued = this.enqueueWarmCommit(state, event, candidate);
+              const queued = this.enqueueWarmCommit(state, event, candidate, profile, committedWarmWrites);
               committedWarmWrites += 1;
               actions.push(
                 this.recordAction({
@@ -2635,14 +2641,16 @@ export class RuntimeLifecycleManager {
       const state = this.loadQueueState();
       this.importQueuedHotMemory(state);
       const now = this.now().getTime();
+      const waiting = this.waitingSelector(state);
       const items = state.items.filter(item => {
 				// Retained hosted snapshots are recovery data, never late legacy uploads.
 				if (item.kind === "hot_write") {
 					const profile = this.queueProfile(item.profileName);
 					if (!profile || !isLocalOnlyRuntimeProfile(profile) || profile.memoryMode === "off") return false;
 				}
-				return !this.claimedQueueItems.has(item.id) && (force || Date.parse(item.availableAt) <= now);
+				return !this.claimedQueueItems.has(item.id) && (force || Date.parse(item.availableAt) <= now) && !waiting(item);
       });
+      if (!items.length) return null;
       // A lost acknowledgment followed by a daemon crash must retry the same
       // paid request. Seal the body on disk before releasing the lifecycle lock.
       for (const item of items) {
@@ -2653,7 +2661,7 @@ export class RuntimeLifecycleManager {
       }
       if (freshlySealed.size) this.saveQueueState(state);
       for (const item of items) this.claimedQueueItems.add(item.id);
-      return structuredClone({ items, processedEventIds: [] }) as RuntimeQueueState;
+      return structuredClone({ items, processedEventIds: [], uploadPauses: state.uploadPauses });
     });
     if (!claimed) return;
     const claimedItems = [...claimed.items];
@@ -2665,6 +2673,9 @@ export class RuntimeLifecycleManager {
       const remaining = new Map(processed.items.map(item => [item.id, item]));
       await this.withLock(async () => {
 				const current = this.loadQueueState();
+        // Only the single flush worker changes pauses. Preserve captures that
+        // arrived while the requests were in flight.
+        current.uploadPauses = processed.uploadPauses;
 				current.items = current.items.flatMap(item => {
 					const expected = original.get(item.id);
 					if (!expected || JSON.stringify(item) !== expected) return [item];
@@ -2721,6 +2732,11 @@ export class RuntimeLifecycleManager {
   }
 
   private saveQueueState(state: RuntimeQueueState): void {
+    if (!state.items.length) {
+      for (const [key, pause] of Object.entries(state.uploadPauses)) {
+        if (pause.reason === "drain" || pause.until <= this.now().getTime()) delete state.uploadPauses[key];
+      }
+    }
     writeJsonFile(queueFile(this.deps.paths.state), state);
     this.saveComputedHealth(state);
   }
@@ -3227,9 +3243,10 @@ export class RuntimeLifecycleManager {
     };
   }
 
-  private buildClient(profile: RuntimeLifecycleProfile, secret: RuntimeLifecycleSecret, beforeColdIngest?: () => void): HostedOnlyBotsClient {
+  private buildClient(profile: RuntimeLifecycleProfile, secret: RuntimeLifecycleSecret, verifyUpload?: () => void): HostedOnlyBotsClient {
     return new HostedOnlyBotsClient({
-      beforeColdIngest,
+      beforeColdIngest: verifyUpload,
+      beforeWarmCommit: verifyUpload,
       apiBase: profile.apiBase,
       npub: profile.npub,
       nsec: secret.nsec,
@@ -3392,12 +3409,17 @@ export class RuntimeLifecycleManager {
   private enqueueWarmCommit(
     state: RuntimeQueueState,
     event: RuntimeLifecycleEvent,
-    candidate: WarmPromotionCandidate
+    candidate: WarmPromotionCandidate,
+    profile: RuntimeLifecycleProfile,
+    committedCount: number,
   ): Extract<RuntimeQueueItem, { kind: "warm_commit" }> {
     const item: Extract<RuntimeQueueItem, { kind: "warm_commit" }> = {
       id: randomUUID(),
       key: `warm:${event.profileName}:${candidate.candidateId}`,
       kind: "warm_commit",
+      identityScope: captureScope(profile, event.workspaceId ?? ""),
+      explicitApproval: explicitApprovalRequested(event),
+      committedCount,
       profileName: event.profileName,
       eventId: event.eventId,
       sessionId: event.sessionId,
@@ -3413,6 +3435,24 @@ export class RuntimeLifecycleManager {
     return item;
   }
 
+  // Skip sleeping accounts before claiming, sealing or copying their backlog
+  // on each worker tick. Always recheck at dispatch, including forced flushes.
+  private waitingSelector(state: RuntimeQueueState) {
+    const targets = new Map<string, UploadRetry | null>();
+    return (item: RuntimeQueueItem) => {
+      // Legacy entries without a destination only move to a local recovery file.
+      if (item.kind === "hot_write" || !item.identityScope) return false;
+      const key = item.kind + ":" + item.profileName;
+      if (!targets.has(key)) {
+        const profile = this.queueProfile(item.profileName);
+        try {
+          targets.set(key, profile && new UploadRetry(state.uploadPauses, profile, item.kind, this.now));
+        } catch { targets.set(key, null); } // Leave invalid profiles to normal dispatch diagnostics.
+      }
+      return targets.get(key)?.waiting() ?? false;
+    };
+  }
+
   private async processDueItems(
     state: RuntimeQueueState, force: boolean, persistState = true, freshlySealed?: ReadonlySet<string>
   ): Promise<RuntimeQueueState> {
@@ -3425,26 +3465,35 @@ export class RuntimeLifecycleManager {
     if (hotSyncEnabled()) tickHotSyncManagers(this.deps.paths.state);
     const now = this.now().getTime();
     const remaining: RuntimeQueueItem[] = [];
-    const ready = state.items.filter((item) => force || new Date(item.availableAt).getTime() <= now);
-    const pending = state.items.filter((item) => !ready.includes(item));
+    const waiting = this.waitingSelector(state);
+    const pending: RuntimeQueueItem[] = [];
 
-    for (const item of ready) {
+    const keepUnsent = (item: RuntimeQueueItem) => {
+      // The detached worker seals all claimed bodies before I/O. Only undo
+      // this flush's seal if we know it never tried the paid request.
+      if (item.kind === "cold_batch" && freshlySealed?.has(item.id)) delete item.sealed;
+      remaining.push(item);
+    };
+    for (const item of state.items) {
+      if (!force && Date.parse(item.availableAt) > now) { pending.push(item); continue; }
+      if (waiting(item)) { keepUnsent(item); continue; }
       if (this.deps.loadContinuityGovernorState().paused) { remaining.push(item); continue; }
-      if (item.kind === "cold_batch" && !item.identityScope) {
+      if (item.kind !== "hot_write" && !item.identityScope) {
 	// Pre-upgrade retries contain a mutable profile name only. Preserve
 	// them locally before removing them from the outgoing queue. A crash
 	// between writes repeats the same durable write, never an upload.
-	const name = "held-cold-" + createHash("sha256").update(JSON.stringify(item)).digest("hex") + ".json";
+	const tier = item.kind === "cold_batch" ? "cold" : "warm";
+	const name = "held-" + tier + "-" + createHash("sha256").update(JSON.stringify(item)).digest("hex") + ".json";
 	try {
 	  writeDurableJsonFile(path.join(this.deps.paths.state, name), item);
 	} catch {
 	  remaining.push(item);
-	  this.deps.writeLog("cold_batch_hold_failed", { queueItemId: item.id });
+	  this.deps.writeLog(item.kind + "_hold_failed", { queueItemId: item.id });
 	  continue;
 	}
-	this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
+	this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: item.kind,
 	  status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
-	  reason: "Held pre-upgrade cold upload locally because its original identity is unknown.", details: { file: name } });
+	  reason: `Held pre-upgrade ${tier} upload locally because its original identity is unknown.`, details: { file: name } });
 	continue;
       }
       if (item.kind === "cold_batch") {
@@ -3480,8 +3529,24 @@ export class RuntimeLifecycleManager {
 	  if (!item.payload.items.length || !fitsColdBudget(item.payload.items, governor)) continue;
 	}
       }
+      let retry: UploadRetry | undefined;
       try {
-        const result = await this.processQueueItem(item);
+        if (item.kind !== "hot_write") {
+          const profile = this.queueProfile(item.profileName);
+          if (profile) {
+            retry = new UploadRetry(state.uploadPauses, profile, item.kind, this.now);
+            if (retry.waiting()) {
+              keepUnsent(item);
+              continue;
+            }
+          }
+        }
+        const result = await this.processQueueItem(item, false, retry);
+        if (result === "awaiting_funds") {
+          keepUnsent(item);
+          continue;
+        }
+        retry?.paceRecovery();
         const warmDecision =
           item.kind === "warm_commit" &&
           result &&
@@ -3523,13 +3588,30 @@ export class RuntimeLifecycleManager {
         this.markSuccess();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-	if (error instanceof ColdDispatchCanceled) {
+	if (error instanceof UploadDispatchCanceled) {
 	  if (error.paused) remaining.push(item);
-	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
+	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: item.kind,
 	    status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
 	    reason: error.message, details: {} });
 	  continue;
 	}
+        const pause = retry?.defer(error);
+        if (pause) {
+          // Keep the sealed request and idempotency key intact. A rate or
+          // billing refusal says nothing about the validity of this batch.
+          if (item.kind === "cold_batch") item.sealed = true;
+          remaining.push(item);
+          const reason = pause.reason === "rate_limit"
+            ? "Upload rate limited. Pending memories are saved locally."
+            : "Paid uploads paused. Pending memories are saved locally. Check crosshead billing status.";
+          this.recordAction({
+            eventId: item.eventId, profileName: item.profileName, type: "queue_retry", status: "retrying",
+            mode: this.queueProfile(item.profileName)?.memoryMode ?? "assist", queueItemId: item.id,
+            reason, details: { kind: item.kind, attempts: item.attempts, pause: pause.reason, retryAt: new Date(pause.until).toISOString() },
+          });
+          this.markFailure(reason);
+          continue;
+        }
         const attempts = item.attempts + 1;
         if (item.kind === "cold_batch" && isUnknownOrForeignContextPackError(message)) {
           const retryableItems = item.payload.items.filter((coldItem) => !isPackBoundContinuityOutcomeItem(coldItem));
@@ -3625,7 +3707,7 @@ export class RuntimeLifecycleManager {
     return state;
   }
 
-  private async processQueueItem(item: RuntimeQueueItem, restoring = false): Promise<Record<string, unknown> | null> {
+  private async processQueueItem(item: RuntimeQueueItem, restoring = false, retry?: UploadRetry): Promise<Record<string, unknown> | null | "awaiting_funds"> {
     const { profile, secret } = this.resolveProfile(item.profileName);
     if (item.kind === "hot_write" && isLocalOnlyRuntimeProfile(profile)) {
       const partition = workspaceHotScope(item.payload.scope, item.workspaceId);
@@ -3644,22 +3726,41 @@ export class RuntimeLifecycleManager {
     }
     // Authentication may have waited on the network. Check the actual
     // destination and live policy again immediately before the paid POST.
-    const verifyCold = () => {
-      if (item.kind !== "cold_batch") return;
-      if (!item.identityScope) throw new ColdDispatchCanceled(false);
+    const verifyUpload = () => {
+      if (item.kind === "hot_write") return;
       const current = this.queueProfile(item.profileName);
       const governor = this.deps.loadContinuityGovernorState();
-      if (governor.paused) throw new ColdDispatchCanceled(true);
-      if (!current || captureScope(profile, item.workspaceId ?? "") !== item.identityScope ||
-	  captureScope(current, item.workspaceId ?? "") !== item.identityScope ||
-	  this.deps.loadSecret(item.profileName)?.nsec !== secret.nsec ||
-	  !current.features.coldSync || !["assist", "auto"].includes(current.memoryMode) ||
-	  governor.invalidConfiguration || !governor.memoryScope.includeColdMemory ||
+      if (governor.paused) throw new UploadDispatchCanceled(true);
+      if (!current || !item.identityScope || captureScope(profile, item.workspaceId ?? "") !== item.identityScope ||
+          captureScope(current, item.workspaceId ?? "") !== item.identityScope || governor.invalidConfiguration ||
+          this.deps.loadSecret(item.profileName)?.nsec !== secret.nsec) throw new UploadDispatchCanceled(false);
+      if (item.kind === "warm_commit") {
+        const candidate = item.payload.candidate;
+        if (!governor.memoryScope.includeWarmMemory || current.memoryMode === "off" ||
+            !automaticWarmCommitDecision(governor.effectivePolicy, {
+              explicit: candidate.scoring.explicit, explicitApproval: item.explicitApproval === true,
+              autoModeEnabled: current.memoryMode === "auto" && current.features.autoWarmPromotion,
+              candidateConfidence: candidate.inferred.confidence, committedCount: item.committedCount ?? 0,
+            }).commit) throw new UploadDispatchCanceled(false);
+        return;
+      }
+      if (!current.features.coldSync || !["assist", "auto"].includes(current.memoryMode) ||
+	  !governor.memoryScope.includeColdMemory ||
 	  !fitsColdBudget(item.payload.items, governor) ||
 	  (item.capture && !sameDreamCaptureGrant(item.capture, dreamCaptureDecision(this.deps.paths.state,
-	    current, item.workspaceId, governor, item.capture.explicit).grant))) throw new ColdDispatchCanceled(false);
+	    current, item.workspaceId, governor, item.capture.explicit).grant))) throw new UploadDispatchCanceled(false);
     };
-    const client = this.buildClient(profile, secret, verifyCold);
+    if (item.kind === "warm_commit") verifyUpload();
+    const client = this.buildClient(profile, secret, verifyUpload);
+    if (retry && item.kind !== "hot_write") {
+      const cost = item.kind === "cold_batch" ? Math.ceil(Buffer.byteLength(JSON.stringify(item.payload.items)) / 1024) : 5;
+      const funded = await retry.funded(async () => {
+        const account = await client.getBillingAccount();
+        this.persistClientSession(item.profileName, secret, client);
+        return account;
+      }, cost);
+      if (!funded) return "awaiting_funds";
+    }
     if (item.kind === "hot_write") {
       const partition = workspaceHotScope(item.payload.scope, item.workspaceId);
       if (partition !== item.payload.scope) await client.writeHotMemory(JSON.stringify(item.payload.hotState, null, 2), partition);
