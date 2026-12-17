@@ -101,6 +101,30 @@ of serialized items. The extra evidence can increase that cost. Use
   `crosshead events` for skips or failed uploads. A pause holds queued work
   until resumed. These controls apply to the default hot-sync path.
 
+## When paid memory uploads pause
+
+If Crosshead needs more credits, the daemon keeps queued cold batches and
+warm writes on disk. It pauses paid memory uploads for that agent on that
+service. Hot sync and other agents can continue. Run `crosshead billing status`
+to check funding and `crosshead events` to see why uploads paused.
+
+The daemon checks the account after five minutes. If the agent still lacks
+the credits for the pending upload, it waits another five minutes. The
+account endpoint reports the agent's own balance. For organization funding
+or credentials without billing access, the daemon tries one queued upload
+after the wait to check whether it can proceed. A spending policy denial
+delays that check for 15 minutes.
+
+On HTTP 429, the daemon waits for the affected route's `Retry-After` deadline
+or one minute if the service gives no delay. A restart or forced flush
+respects these pauses. Rejected attempts leave the ordinary retry budget
+intact. When sending resumes, the daemon spaces out queued uploads and
+rechecks the original identity and current permissions before sending.
+
+An older queued write without a recorded destination stays local in a
+`held-cold-*` or `held-warm-*` file in the runtime state directory. The
+daemon cannot safely assign it to the agent now using that profile name.
+
 ## Verified archive recall
 
 From the workspace, preview the complete saved task and verify its requirements

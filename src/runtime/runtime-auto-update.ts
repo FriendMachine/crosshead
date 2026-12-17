@@ -2,7 +2,7 @@ import { existsSync, openSync, closeSync, readFileSync, readdirSync, rmSync, mkd
 import path from "path";
 import { execFileSync } from "child_process";
 import { ensureRuntimeHomeLayout, writeJsonFile, sanitizeLogValue, writeRuntimeLog } from "./runtime-persistence";
-import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, AUTO_UPDATE_IDLE_MS, daemonRunsOrganizationalWorker, hostHooksRunning, hostsIdle } from "./runtime-idle-update";
+import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, AUTO_UPDATE_IDLE_MS, daemonRunsOrganizationalWorker, hostHooksRunning, hostsIdle, queueBlocksUpdate } from "./runtime-idle-update";
 import { inspectInstalledRuntimeRelease, inspectPublishedRuntimeRelease, updateManagedRuntimeRelease } from "./local-runtime";
 import { verifyGitHubReleaseAttestation } from "./release-attestation";
 import semver from "semver";
@@ -131,11 +131,7 @@ const installWhenIdle = async (paths: ReturnType<typeof ensureRuntimeHomeLayout>
 	if (policy.mode === "manual" || (process.env.CROSSHEAD_AUTO_UPDATE ?? process.env.ONLYBOTS_AUTO_UPDATE) === "0") return "";
 	if (daemonRunsOrganizationalWorker(paths)) return "";
 	if (!installed) return "Crosshead automatic update skipped: this install does not identify a managed release. Repair it with crosshead update --sha256 <trusted-digest>.";
-	const queued = (): boolean => {
-		const queueFile = path.join(paths.state, "queue.json");
-		return existsSync(queueFile) && (read(queueFile).items ?? []).length > 0;
-	};
-	const busy = (): boolean => queued() || !hostsIdle(paths, deps.now()) || deps.hooksRunning(excludePid);
+	const busy = (): boolean => queueBlocksUpdate(paths, deps.now()) || !hostsIdle(paths, deps.now()) || deps.hooksRunning(excludePid);
 	if (busy()) return "";
 	const stateFile = path.join(paths.state, "release-update.json");
 	const state = existsSync(stateFile) ? read(stateFile) : {};
