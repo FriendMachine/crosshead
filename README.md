@@ -482,3 +482,15 @@ verifies and attaches these files to a GitHub release. The hosted service
 vendors a verified release; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Public service advertisements and work opportunities use [NIP-99 listings](docs/NOSTR-LISTINGS.md).
+
+### Recovering failed memory uploads
+
+After a permanent embedding input rejection or ten failed attempts, Crosshead
+keeps the sealed cold-memory batch locally in the private queue file. Automatic
+flushes leave it alone. With the daemon running, use
+`crosshead memory failed list --profile <name>` to see IDs and counts without
+printing memory contents. Once the cause is resolved,
+`crosshead memory failed retry <id> --profile <name>` requeues the same paid
+request subject to current permissions, identity, budget and backoff.
+`crosshead memory failed discard <id> --profile <name>` removes the local
+failed copy permanently. Older versions only recorded failure metadata.

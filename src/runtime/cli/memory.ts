@@ -12,6 +12,15 @@ export const memoryFromCli = async (argv: string[]): Promise<string> => {
 	const { positionals, flags } = parseArgs(argv);
 	const subcommand = positionals[0];
 	const profileName = typeof flags.profile === "string" ? flags.profile : undefined;
+	if (subcommand === "failed") {
+		const [, action = "list", id] = positionals;
+		if (flags.profile !== undefined && typeof flags.profile !== "string") throw new Error("Expected --profile <name>");
+		if (positionals.length > 3 || (action === "list" ? id : !id) || !["list", "retry", "discard"].includes(action)) {
+			throw new Error("Usage: crosshead memory failed [list | retry <id> | discard <id>]");
+		}
+		const client = new LocalRuntimeClient({ home: typeof flags.home === "string" ? flags.home : undefined });
+		return JSON.stringify(await client.failedUploads(action, id, profileName), null, 2);
+	}
 	const daemon = new OnlyBotsLocalRuntimeDaemon(typeof flags.home === "string" ? flags.home : undefined);
 
 	if (subcommand === "sync" || (subcommand === "hot" && positionals[1] === "reset")) {

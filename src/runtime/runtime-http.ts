@@ -439,6 +439,13 @@ export const handleRuntimeDaemonRequest = async (
 				});
 				return;
 			}
+			if (request.method === "POST" && url.pathname === "/v1/memory/failed-uploads") {
+				const { action, id, profileName } = await readBody(request) as Record<string, unknown>;
+				if (typeof action !== "string" || (profileName !== undefined && typeof profileName !== "string") ||
+					(id !== undefined && typeof id !== "string")) throw new Error("Invalid failed upload request");
+				sendJson(response, 200, await daemon.failedUploads(action, id, profileName));
+				return;
+			}
 			if (request.method === "GET" && url.pathname === "/v1/events") {
 				const activity = await daemon.readActivity(Number(url.searchParams.get("lines") ?? 50));
 				sendJson(response, 200, activity);
