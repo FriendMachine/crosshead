@@ -402,6 +402,7 @@ export const runOnlyBotsCtlCli = async (
 				rememberHelpLine,
 				decideHelpLine,
 				lessonHelpLine,
+				"crosshead memory failed [list | retry <id> | discard <id>] [--profile <name>] [--home <path>]",
 				"crosshead memory sync [--home <path>] [--profile <name>]",
 				"crosshead memory hot reset --scope <scope> [--home <path>] [--profile <name>]",
 				"crosshead memory hot [--inspect] [--home <path>] [--profile <name>] [--json|--debug]",

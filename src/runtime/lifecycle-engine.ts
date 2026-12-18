@@ -32,7 +32,7 @@ import {
   pickHotContextValidationCommand,
 } from "./hot-context-cues";
 import { buildRuntimeBillingRemediation, formatRuntimeBillingRemediation, isBillingBlockedError } from "./billing-remediation";
-import { describeBoundedRecallFallback, describeHostedFailure, HostedOnlyBotsClient, hostedSessionMatches, normalizeApiBase, type HostedSession } from "./hosted-client";
+import { describeBoundedRecallFallback, describeHostedFailure, HostedOnlyBotsClient, HostedOnlyBotsRequestError, hostedSessionMatches, normalizeApiBase, type HostedSession } from "./hosted-client";
 import { isLocalOnlyRuntimeProfile, readLocalHotMemory, writeLocalHotMemory } from "./local-hot-memory";
 import { workspaceHotScope, selectWorkspaceHotState } from "./workspace-hot-memory";
 import { buildRuntimeContinuityOutcome, parseRuntimeContinuityOutcomeContent } from "./continuity-outcomes";
@@ -321,6 +321,7 @@ type RuntimeQueueItem =
       identityScope?: string;
       capture?: DreamCaptureGrant;
       sealed?: boolean;
+      recovery?: { attempts: number; failedAt: string; reason: FailedColdUpload["reason"] };
       profileName: string;
       eventId: string;
       sessionId: string | null;
@@ -351,7 +352,14 @@ type RuntimeQueueItem =
       };
     };
 
+type FailedColdUpload = {
+  item: Extract<RuntimeQueueItem, { kind: "cold_batch" }>;
+  failedAt: string;
+  reason: "embedding_input_rejected" | "attempts_exhausted";
+};
+
 type RuntimeQueueState = {
+  failedCold?: FailedColdUpload[];
   items: RuntimeQueueItem[];
   uploadPauses: UploadPauses;
   processedEventIds: string[];
@@ -853,6 +861,7 @@ const normalizeQueueState = (value: unknown): RuntimeQueueState => {
   }
   const raw = value as Record<string, unknown>;
   return {
+    ...(Array.isArray(raw.failedCold) ? { failedCold: raw.failedCold as FailedColdUpload[] } : {}),
     uploadPauses: (asRecord(raw.uploadPauses) ?? {}) as UploadPauses,
     items: Array.isArray(raw.items) ? (raw.items as RuntimeQueueItem[]) : [],
     ...(Array.isArray(raw.capturedTurnIds) ? { capturedTurnIds: raw.capturedTurnIds } : {}),
@@ -2612,6 +2621,52 @@ export class RuntimeLifecycleManager {
 		}
 	}
 
+  // A failed batch is retained in the same atomic file as pending work. It
+  // can't be claimed by a flush, coalesced with new captures or block updates.
+  async failedUploads(action: string, id?: string, profileName?: string) {
+    return this.withLock(async () => {
+      const name = profileName ?? this.deps.loadDefaultProfileName();
+      if (!name) throw new Error("Choose a profile with --profile");
+      const state = this.loadQueueState();
+      const failed = (state.failedCold ?? []).filter(f => f.item.profileName === name);
+      if (action === "list") {
+        return failed.map(({ item, reason, failedAt }) => ({
+          id: item.id, failedAt, reason, attempts: item.attempts, items: item.payload.items.length,
+        }));
+      }
+      if (action !== "retry" && action !== "discard") throw new Error("Expected list, retry or discard");
+      const entry = failed.find(f => f.item.id === id);
+      if (!id || !entry) throw new Error("Failed upload not found for this profile");
+      if (action === "retry") {
+        const { item } = entry;
+        const profile = this.queueProfile(name);
+        if (item.kind !== "cold_batch" || !profile || !this.canSendCold(item, profile) ||
+            this.deps.loadContinuityGovernorState().paused || state.items.some(i => i.id === id)) {
+          throw new Error("Cannot retry under the current profile or policy. Failed upload retained.");
+        }
+        // Keep the exact body, destination and authorization. Normal dispatch
+        // rechecks these and honors existing billing and rate-limit pauses.
+        state.items.push({
+          ...item, sealed: true, attempts: 0, availableAt: this.now().toISOString(),
+          recovery: { attempts: item.attempts, failedAt: entry.failedAt, reason: entry.reason },
+        });
+      }
+      state.failedCold = state.failedCold!.filter(f => f !== entry);
+      this.saveQueueState(state);
+      return { id, status: action === "retry" ? "queued" : "discarded" };
+    });
+  }
+
+  private canSendCold(item: FailedColdUpload["item"], profile: RuntimeLifecycleProfile): boolean {
+    const governor = this.deps.loadContinuityGovernorState();
+    return captureScope(profile, item.workspaceId ?? "") === item.identityScope &&
+      profile.features.coldSync && ["assist", "auto"].includes(profile.memoryMode) &&
+      !governor.invalidConfiguration && governor.memoryScope.includeColdMemory &&
+      fitsColdBudget(item.payload.items, governor) &&
+      (!item.capture || sameDreamCaptureGrant(item.capture, dreamCaptureDecision(this.deps.paths.state,
+        profile, item.workspaceId, governor, item.capture.explicit).grant));
+  }
+
   async flushDueItems(force: boolean = true): Promise<void> {
     if (!hotSyncEnabled()) {
       await this.withLock(async () => {
@@ -2671,6 +2726,7 @@ export class RuntimeLifecycleManager {
       // remain durable, and new captures coalesce only into unclaimed items.
       const processed = await this.processDueItems(claimed, true, false, freshlySealed);
       const remaining = new Map(processed.items.map(item => [item.id, item]));
+      const failed = new Map(processed.failedCold?.map(entry => [entry.item.id, entry]));
       await this.withLock(async () => {
 				const current = this.loadQueueState();
         // Only the single flush worker changes pauses. Preserve captures that
@@ -2679,6 +2735,8 @@ export class RuntimeLifecycleManager {
 				current.items = current.items.flatMap(item => {
 					const expected = original.get(item.id);
 					if (!expected || JSON.stringify(item) !== expected) return [item];
+					const failure = failed.get(item.id);
+					if (failure) (current.failedCold ??= []).push(failure);
 					const retry = remaining.get(item.id);
 					return retry ? [retry] : [];
 				});
@@ -3468,6 +3526,14 @@ export class RuntimeLifecycleManager {
     const waiting = this.waitingSelector(state);
     const pending: RuntimeQueueItem[] = [];
 
+    // An operator retry may have waited behind a billing pause. If consent
+    // changed in the meantime, retain the original without mutating its body.
+    const restoreFailure = (item: RuntimeQueueItem) => {
+      if (item.kind !== "cold_batch" || !item.recovery) return false;
+      const { recovery: { failedAt, reason, attempts }, ...original } = item;
+      (state.failedCold ??= []).push({ item: { ...original, attempts }, failedAt, reason });
+      return true;
+    };
     const keepUnsent = (item: RuntimeQueueItem) => {
       // The detached worker seals all claimed bodies before I/O. Only undo
       // this flush's seal if we know it never tried the paid request.
@@ -3503,6 +3569,7 @@ export class RuntimeLifecycleManager {
 	    !profile.features.coldSync || !["assist", "auto"].includes(profile.memoryMode) ||
 	    governor.invalidConfiguration || !governor.memoryScope.includeColdMemory ||
 	    !fitsColdBudget(item.payload.items, governor)) {
+	  restoreFailure(item);
 	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "cold_batch",
 	    status: "skipped", mode: profile?.memoryMode ?? "off", queueItemId: item.id,
 	    reason: "Canceled queued cold upload because the identity, profile or policy changed.", details: {} });
@@ -3519,6 +3586,7 @@ export class RuntimeLifecycleManager {
 	    mode: profile?.memoryMode ?? "off", queueItemId: item.id,
 	    reason: "Canceled queued dream evidence because the profile, approval or policy changed.", details: {},
 	  });
+	  if (restoreFailure(item)) continue;
 	  // Preserve independently authorized archives only before the first
 	  // attempt. A paid retry must never change its original request body.
 	  if (governor.invalidConfiguration || !freshlySealed?.has(item.id) || !profile || !item.workspaceId || item.attempts || !profile.features.coldSync ||
@@ -3590,6 +3658,7 @@ export class RuntimeLifecycleManager {
         const message = error instanceof Error ? error.message : String(error);
 	if (error instanceof UploadDispatchCanceled) {
 	  if (error.paused) remaining.push(item);
+	  else restoreFailure(item);
 	  this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: item.kind,
 	    status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
 	    reason: error.message, details: {} });
@@ -3614,6 +3683,15 @@ export class RuntimeLifecycleManager {
         }
         const attempts = item.attempts + 1;
         if (item.kind === "cold_batch" && isUnknownOrForeignContextPackError(message)) {
+          if (restoreFailure(item)) {
+            this.recordAction({
+              eventId: item.eventId, profileName: item.profileName, type: "queue_dead_letter",
+              mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", status: "failed",
+              queueItemId: item.id, reason: "Retry blocked by an invalid context pack. Original batch retained.",
+              details: { kind: item.kind, attempts },
+            });
+            continue;
+          }
           const retryableItems = item.payload.items.filter((coldItem) => !isPackBoundContinuityOutcomeItem(coldItem));
           const droppedItems = item.payload.items.length - retryableItems.length;
           if (retryableItems.length > 0 && droppedItems > 0) {
@@ -3661,7 +3739,16 @@ export class RuntimeLifecycleManager {
           });
           continue;
         }
-        if (attempts >= this.maxQueueAttempts) {
+        const rejectedInput = item.kind === "cold_batch" && error instanceof HostedOnlyBotsRequestError &&
+          error.status === 422 && error.code === "embedding_input_rejected";
+        if (rejectedInput || attempts >= this.maxQueueAttempts) {
+          if (item.kind === "cold_batch") {
+            (state.failedCold ??= []).push({
+              item: { ...item, attempts, sealed: true, recovery: undefined },
+              failedAt: this.now().toISOString(),
+              reason: rejectedInput ? "embedding_input_rejected" : "attempts_exhausted",
+            });
+          }
           this.recordAction({
             eventId: item.eventId,
             profileName: item.profileName,
@@ -3744,11 +3831,7 @@ export class RuntimeLifecycleManager {
             }).commit) throw new UploadDispatchCanceled(false);
         return;
       }
-      if (!current.features.coldSync || !["assist", "auto"].includes(current.memoryMode) ||
-	  !governor.memoryScope.includeColdMemory ||
-	  !fitsColdBudget(item.payload.items, governor) ||
-	  (item.capture && !sameDreamCaptureGrant(item.capture, dreamCaptureDecision(this.deps.paths.state,
-	    current, item.workspaceId, governor, item.capture.explicit).grant))) throw new UploadDispatchCanceled(false);
+      if (!this.canSendCold(item, current)) throw new UploadDispatchCanceled(false);
     };
     if (item.kind === "warm_commit") verifyUpload();
     const client = this.buildClient(profile, secret, verifyUpload);

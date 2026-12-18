@@ -2651,6 +2651,10 @@ export class OnlyBotsLocalRuntimeDaemon {
 		await this.lifecycleManager.flushDueItems(force);
 	}
 
+	async failedUploads(action: string, id?: string, profileName?: string) {
+		return this.lifecycleManager.failedUploads(action, id, profileName);
+	}
+
 	async readActivity(lines: number = 50): Promise<RuntimeLifecycleActivity> {
 		return this.lifecycleManager.readActivity(lines);
 	}

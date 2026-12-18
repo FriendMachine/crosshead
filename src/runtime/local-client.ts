@@ -168,6 +168,10 @@ export class LocalRuntimeClient {
     });
   }
 
+  async failedUploads(action: string, id?: string, profileName?: string) {
+    return this.request("POST", "/v1/memory/failed-uploads", { body: { action, id, profileName } });
+  }
+
   async readActivity(lines: number = 50): Promise<RuntimeLifecycleActivity> {
     return this.request<RuntimeLifecycleActivity>("GET", "/v1/events", {
       query: {

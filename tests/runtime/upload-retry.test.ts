@@ -17,7 +17,7 @@ afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(maxQueueAttempts = 1) {
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("unexpected network request")));
   const state = mkdtempSync(path.join(tmpdir(), "upload-retry-"));
   homes.push(state);
@@ -37,7 +37,7 @@ function fixture() {
   const governor = buildContinuityGovernorState(buildDefaultContinuityPolicy(), []);
   let now = Date.now();
   const manager = () => new RuntimeLifecycleManager({
-    paths: { state }, now: () => new Date(now), maxQueueAttempts: 1,
+    paths: { state }, now: () => new Date(now), maxQueueAttempts,
     loadDefaultProfileName: () => "first", loadProfile: name => agents.get(name)!.profile,
     loadSecret: name => agents.get(name)!.secret, saveSecret: () => {},
     loadContinuityGovernorState: () => governor, writeLog: () => {},
@@ -352,5 +352,90 @@ describe("paid upload backoff", () => {
     expect(requests[0].key).toMatch(/^memory_cold_ingest_v1-/);
     expect(requests[0]).toEqual(requests[1]);
     expect(h.queue().items).toHaveLength(0);
+  });
+});
+
+describe("failed cold upload recovery", () => {
+  it.each(["true", "false"])("parks a permanent rejection immediately and only requeues the sealed batch on request, hot sync %s", async enabled => {
+    vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", enabled);
+    const h = fixture(10);
+    h.add("long");
+    h.add("ok");
+    h.cold.mockRejectedValueOnce(new HostedOnlyBotsRequestError({
+      status: 422, code: "embedding_input_rejected", message: "Unsupported embedding input",
+    }));
+    const original = h.queue().items[0];
+    await h.manager().flushDueItems();
+    expect(h.queue().items).toHaveLength(0);
+    expect(h.queue().failedCold[0].item).toMatchObject({ ...original, attempts: 1, sealed: true });
+    const manager = h.manager();
+    h.advance(60_000);
+    await manager.flushDueItems();
+    expect(h.cold).toHaveBeenCalledTimes(2);
+    expect(await manager.failedUploads("list")).toEqual([{
+      id: "long", attempts: 1, items: 1, reason: "embedding_input_rejected", failedAt: expect.any(String),
+    }]);
+    expect(await manager.failedUploads("list", undefined, "second")).toEqual([]);
+    await expect(manager.failedUploads("discard", "long", "second")).rejects.toThrow();
+    const profile = h.agents.get("first")!.profile;
+    const api = profile.apiBase;
+    profile.apiBase = "https://example.com";
+    await expect(manager.failedUploads("retry", "long")).rejects.toThrow();
+    profile.apiBase = api;
+    profile.features.coldSync = false;
+    await expect(manager.failedUploads("retry", "long")).rejects.toThrow();
+    profile.features.coldSync = true;
+    expect(await manager.failedUploads("retry", "long")).toEqual({ id: "long", status: "queued" });
+    await expect(manager.failedUploads("retry", "long")).rejects.toThrow();
+    expect(h.queue().items[0]).toMatchObject({ sealed: true, attempts: 0, payload: original.payload });
+    await h.manager().flushDueItems();
+    expect(h.cold).toHaveBeenCalledTimes(3);
+    expect(h.cold.mock.calls[2]).toEqual(h.cold.mock.calls[0]);
+    expect(await manager.failedUploads("list")).toEqual([]);
+  });
+
+  it.each(["true", "false"])("preserves manual retries after revocation or stale context references, hot sync %s", async enabled => {
+    vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", enabled);
+    const h = fixture();
+    h.add("retained");
+    h.cold.mockRejectedValueOnce(new Error("unavailable"));
+    await h.manager().flushDueItems();
+    const failed = h.queue().failedCold;
+    await h.manager().failedUploads("retry", "retained");
+    const profile = h.agents.get("first")!.profile;
+    profile.features.coldSync = false;
+    await h.manager().flushDueItems();
+    expect(h.cold).toHaveBeenCalledOnce();
+    expect(h.queue().failedCold).toEqual(failed);
+    profile.features.coldSync = true;
+    await h.manager().failedUploads("retry", "retained");
+    h.cold.mockRejectedValueOnce(new Error("pack_id is unknown"));
+    await h.manager().flushDueItems();
+    expect(h.cold).toHaveBeenCalledTimes(2);
+    expect(h.queue().failedCold).toEqual(failed);
+    expect(h.queue().items).toEqual([]);
+  });
+
+  it("retries a transient 503, preserves exhausted batches across concurrent captures and supports explicit discard", async () => {
+    vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", "true");
+    const h = fixture(2);
+    h.add("failed");
+    const unavailable = new HostedOnlyBotsRequestError({ status: 503, code: "embedding_unavailable", message: "Unavailable" });
+    h.cold.mockRejectedValueOnce(unavailable).mockImplementationOnce(async () => {
+      h.add("concurrent");
+      throw unavailable;
+    });
+    const manager = h.manager();
+    await manager.flushDueItems();
+    expect(await manager.failedUploads("list")).toEqual([]);
+    expect(h.queue().items[0].attempts).toBe(1);
+    h.advance(3_000);
+    await manager.flushDueItems(false);
+    expect(h.queue().items.map((i: { id: string }) => i.id)).toEqual(["concurrent"]);
+    expect(h.queue().failedCold[0]).toMatchObject({ item: { id: "failed", attempts: 2 }, reason: "attempts_exhausted" });
+    await manager.failedUploads("discard", "failed");
+    await manager.flushDueItems();
+    expect(h.cold).toHaveBeenCalledTimes(3);
+    expect(await manager.failedUploads("list")).toEqual([]);
   });
 });
