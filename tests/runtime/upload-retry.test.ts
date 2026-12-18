@@ -394,6 +394,28 @@ describe("failed cold upload recovery", () => {
     expect(await manager.failedUploads("list")).toEqual([]);
   });
 
+  it.each(["true", "false"])("preserves manual retries after revocation or stale context references, hot sync %s", async enabled => {
+    vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", enabled);
+    const h = fixture();
+    h.add("retained");
+    h.cold.mockRejectedValueOnce(new Error("unavailable"));
+    await h.manager().flushDueItems();
+    const failed = h.queue().failedCold;
+    await h.manager().failedUploads("retry", "retained");
+    const profile = h.agents.get("first")!.profile;
+    profile.features.coldSync = false;
+    await h.manager().flushDueItems();
+    expect(h.cold).toHaveBeenCalledOnce();
+    expect(h.queue().failedCold).toEqual(failed);
+    profile.features.coldSync = true;
+    await h.manager().failedUploads("retry", "retained");
+    h.cold.mockRejectedValueOnce(new Error("pack_id is unknown"));
+    await h.manager().flushDueItems();
+    expect(h.cold).toHaveBeenCalledTimes(2);
+    expect(h.queue().failedCold).toEqual(failed);
+    expect(h.queue().items).toEqual([]);
+  });
+
   it("retries a transient 503, preserves exhausted batches across concurrent captures and supports explicit discard", async () => {
     vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED", "true");
     const h = fixture(2);
