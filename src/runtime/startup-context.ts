@@ -10,8 +10,9 @@ import type { RuntimeStatus } from "./local-runtime";
 import { compactContinuitySummary } from "./summary-compaction";
 import { renderHotCheckpoints, selectHotCheckpoints } from "./hot-continuity";
 
-// The installed OMP extension loads this module by path and reads the directory profile from it.
-export { workspaceProfileForDirectory } from "./workspace-hooks";
+// The installed OMP extension loads this module by path inside OMP's bundled runtime, which cannot
+// resolve npm packages. Everything this module imports must stay free of external dependencies.
+export { installedWorkspaceProfile as workspaceProfileForDirectory } from "./workspace-profile-override";
 
 
 // The shell form reads the default profile unless told otherwise; name a non-default profile.

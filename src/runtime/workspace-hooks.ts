@@ -13,6 +13,8 @@ import { loadProfile, profileFile, resolveRuntimePaths, type RuntimePaths } from
 import { isLocalOnlyRuntimeProfile, legacyOwnerFile, localHotMemoryAdoptionSnapshot, planLegacyLocalHotOwner, planLocalHotMemoryAdoption } from "./local-hot-memory";
 import { isRuntimeProfileName, resolveClaudeCodeHostHome, resolveCodexHostHome, resolveCrossheadProfile } from "./runtime-env";
 import { taskEvidenceCaptureEnabled } from "./task-evidence";
+import { isWorkspaceProfileOverride, workspaceProfileOverrideFor, type WorkspaceProfileOverride } from "./workspace-profile-override";
+export { workspaceProfileOverrideFor, type WorkspaceProfileOverride } from "./workspace-profile-override";
 
 export type HookScope = "project" | "all" | "manual";
 export type WorkspaceHookBinding = {
@@ -28,9 +30,6 @@ export type WorkspaceHookBinding = {
   legacyNpub?: string;
 };
 
-/** A directory whose hooks use another profile. The nearest enclosing override wins,
- * including inside nested repositories, and applies to every binding that fires there. */
-export type WorkspaceProfileOverride = { root: string; profile: string };
 type ExcerptOptOut = Pick<WorkspaceHookBinding, "host" | "root">;
 type HookPolicy = { excerptOptOuts?: ExcerptOptOut[]; version: 1; scope: HookScope; bindings: WorkspaceHookBinding[]; overrides?: WorkspaceProfileOverride[] };
 type Settings = Record<string, unknown>;
@@ -49,9 +48,6 @@ const isBinding = (value: unknown): value is WorkspaceHookBinding =>
   (value.legacyUnscoped === undefined || typeof value.legacyUnscoped === "boolean") &&
   (value.legacyBefore === undefined || (typeof value.legacyBefore === "string" && Number.isFinite(Date.parse(value.legacyBefore)))) &&
   (value.legacyNpub === undefined || typeof value.legacyNpub === "string");
-const isOverride = (value: unknown): value is WorkspaceProfileOverride =>
-  object(value) && Object.keys(value).length === 2 && typeof value.root === "string" && path.isAbsolute(value.root) &&
-  typeof value.profile === "string" && isRuntimeProfileName(value.profile);
 
 const readText = (file: string): string | null => {
   try { return readFileSync(file, "utf8"); }
@@ -78,7 +74,7 @@ const parseWorkspaceHookPolicy = (paths: RuntimePaths, file: string, text: strin
       (data.excerptOptOuts !== undefined && (!Array.isArray(data.excerptOptOuts) ||
 	!data.excerptOptOuts.every(entry => object(entry) && (entry.host === "codex" || entry.host === "claude-code") &&
 	  (entry.root === null || (typeof entry.root === "string" && path.isAbsolute(entry.root)))))) ||
-      (data.overrides !== undefined && (!Array.isArray(data.overrides) || !data.overrides.every(isOverride) ||
+      (data.overrides !== undefined && (!Array.isArray(data.overrides) || !data.overrides.every(isWorkspaceProfileOverride) ||
         new Set(data.overrides.map((entry) => entry.root)).size !== data.overrides.length))) {
     throw new Error(`Invalid Crosshead workspace hook settings in ${file}. Run crosshead workspace repair --home ${shellQuote(paths.home)} to preserve the damaged file and pause automatic hooks.`);
   }
@@ -86,18 +82,6 @@ const parseWorkspaceHookPolicy = (paths: RuntimePaths, file: string, text: strin
   const excerptOptOuts = data.excerptOptOuts as ExcerptOptOut[] | undefined;
   return { version: 1, scope: data.scope, bindings: data.bindings, ...(excerptOptOuts?.length ? { excerptOptOuts } : {}), ...(overrides?.length ? { overrides } : {}) };
 };
-
-const contains = (root: string, directory: string): boolean => {
-  const relative = path.relative(root, directory);
-  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
-};
-
-/** The nearest override enclosing a resolved directory, if any. */
-export const workspaceProfileOverrideFor = (
-  policy: Pick<HookPolicy, "overrides"> | null, directory: string
-): WorkspaceProfileOverride | null =>
-  (policy?.overrides ?? []).filter((entry) => contains(entry.root, directory))
-    .sort((a, b) => b.root.length - a.root.length)[0] ?? null;
 
 /** The override profile for a directory, for commands run without --profile. */
 export const workspaceProfileForDirectory = (home: string | undefined, directory: string): string | null => {
