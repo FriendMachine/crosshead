@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
@@ -81,6 +81,30 @@ describe("adapter-utils", () => {
     }) as new (options: Record<string, string>) => { profileName: string };
 
     expect(new Runtime({ home: "/home/runtime", workspaceRoot: "/work/client" }).profileName).toBe(expected);
+  });
+
+  it("loads the startup module without npm packages and finds the directory profile", () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "crosshead-omp-startup-")));
+    try {
+      cpSync(path.resolve("dist/runtime"), path.join(root, "dist", "runtime"), { recursive: true });
+      cpSync(path.resolve("dist/protocol"), path.join(root, "dist", "protocol"), { recursive: true });
+      const nested = path.join(root, "work", "client", "app");
+      mkdirSync(nested, { recursive: true });
+      mkdirSync(path.join(root, "home", "config"), { recursive: true });
+      writeFileSync(path.join(root, "home", "config", "workspace-hooks.json"), JSON.stringify({
+        version: 1, scope: "all", bindings: [], overrides: [
+          { root: path.join(root, "work"), profile: "work" },
+          { root: path.join(root, "work", "client"), profile: "client" },
+        ],
+      }));
+      const script = `const m = require(process.argv[1]); console.log(JSON.stringify([typeof m.renderRuntimeStartupContext,
+        ...process.argv.slice(3).map((directory) => m.workspaceProfileForDirectory(process.argv[2], directory))]))`;
+      const output = execFileSync(process.execPath, ["-e", script, path.join(root, "dist", "runtime", "startup-context.js"),
+        path.join(root, "home"), nested, path.join(root, "work"), root], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH } });
+      expect(JSON.parse(output)).toEqual(["function", "client", "work", null]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("keeps hosted lifecycle fields out of installed OMP prompts", () => {
