@@ -10,6 +10,9 @@ import type { RuntimeStatus } from "./local-runtime";
 import { compactContinuitySummary } from "./summary-compaction";
 import { renderHotCheckpoints, selectHotCheckpoints } from "./hot-continuity";
 
+// The installed OMP extension loads this module by path and reads the directory profile from it.
+export { workspaceProfileForDirectory } from "./workspace-hooks";
+
 
 // The shell form reads the default profile unless told otherwise; name a non-default profile.
 const capabilityLine = (profileName: string, hostedMail: boolean, agentDeals: boolean): string => {

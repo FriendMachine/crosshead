@@ -60,6 +60,29 @@ describe("adapter-utils", () => {
     expect(messages[2]).toHaveProperty("richText");
   });
 
+  it.each([
+    ["the directory override", "client", "client"],
+    ["the installed profile without an override", null, "work"],
+  ])("runs OMP sessions with %s", (_label, override, expected) => {
+    const start = OMP_INSTALLED_EXTENSION_SOURCE.indexOf("class OmpOnlyBotsRuntime {");
+    const classSource = OMP_INSTALLED_EXTENSION_SOURCE.slice(start, OMP_INSTALLED_EXTENSION_SOURCE.indexOf("\n}\n", start) + 3);
+    const Runtime = runInNewContext([
+      OMP_INSTALLED_EXTENSION_SOURCE.match(/^const pickString = .*$/m)![0],
+      `${classSource}\nOmpOnlyBotsRuntime`,
+    ].join("\n"), {
+      path,
+      fs: { existsSync: () => false },
+      PI_ADAPTER_MARKER: "marker",
+      readJson: () => ({ marker: "marker", profileName: "work" }),
+      loadStartupContextModule: () => ({
+        workspaceProfileForDirectory: (home: string, directory: string) =>
+          home === "/home/runtime" && directory === "/work/client" ? override : "wrong arguments",
+      }),
+    }) as new (options: Record<string, string>) => { profileName: string };
+
+    expect(new Runtime({ home: "/home/runtime", workspaceRoot: "/work/client" }).profileName).toBe(expected);
+  });
+
   it("keeps hosted lifecycle fields out of installed OMP prompts", () => {
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("injectedContext: \"\"");
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("contextText = renderHotMemoryFallback(hotMemorySnapshot)");

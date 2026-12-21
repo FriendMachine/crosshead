@@ -24,7 +24,7 @@ export const hardenOmpExtensionSource = (
 	source: string,
 	pinnedRuntimeHome?: string,
 	archiveRecall = true,
-	dropRichText = true,
+	currentRelease = true,
 ): string => {
 	const safeRuntimeHomeResolver = pinnedRuntimeHome
 		? `const resolveRuntimeHome = () => ${JSON.stringify(path.resolve(pinnedRuntimeHome))};`
@@ -148,9 +148,25 @@ export const hardenOmpExtensionSource = (
 				].join("\n"),
 			],
 		] as const : []),
-		// Interactive OMP renders a user message from richText when it is present and keeps only the
-		// attachments from content, so context added to content alone never reaches the model.
-		...(dropRichText ? [
+		...(currentRelease ? [
+			// Use the same per-directory profile override as the Claude Code and Codex hooks.
+			[
+				[
+					'    this.profileName = pickString(this.config.profileName, "default");',
+					'    this.adapterVersion = pickString(this.config.adapterVersion, "0.3.0");',
+					"    this.startupContext = loadStartupContextModule(home, workspaceRoot);",
+				].join("\n"),
+				[
+					'    this.adapterVersion = pickString(this.config.adapterVersion, "0.3.0");',
+					"    this.startupContext = loadStartupContextModule(home, workspaceRoot);",
+					"    this.profileName = pickString(",
+					"      this.startupContext?.workspaceProfileForDirectory?.(home, workspaceRoot),",
+					'      pickString(this.config.profileName, "default"),',
+					"    );",
+				].join("\n"),
+			],
+			// Interactive OMP renders a user message from richText when it is present and keeps only the
+			// attachments from content, so context added to content alone never reaches the model.
 			[
 				[
 					"  return messages.map((message, index) =>",
