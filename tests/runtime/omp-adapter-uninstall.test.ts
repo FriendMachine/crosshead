@@ -45,10 +45,13 @@ describe("OMP project adapter uninstall", () => {
 		expect(existsSync(installed.envrcFile!)).toBe(false);
 	});
 
-	it("removes the previous managed extension after a runtime upgrade", async () => {
+	it.each([
+		["without archive recall", false],
+		["that kept richText", true],
+	])("removes a managed extension from an earlier release %s", async (_label, archiveRecall) => {
 		const { runtimeHome, workspaceRoot, ompBinary } = fixture();
 		const installed = await installOmpProjectAdapter({ home: runtimeHome, workspaceRoot, ompBinary });
-		writeFileSync(installed.extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false));
+		writeFileSync(installed.extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, archiveRecall, false));
 
 		await uninstallOmpProjectAdapter({ home: runtimeHome, workspaceRoot });
 		expect(existsSync(installed.extensionFile)).toBe(false);
@@ -58,7 +61,7 @@ describe("OMP project adapter uninstall", () => {
 		const { runtimeHome, workspaceRoot, ompBinary } = fixture();
 		const options = { home: runtimeHome, workspaceRoot, ompBinary };
 		const { extensionFile } = await installOmpProjectAdapter(options);
-		writeFileSync(extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false));
+		writeFileSync(extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, false));
 
 		await installOmpProjectAdapter(options);
 		expect(readFileSync(extensionFile, "utf8")).toBe(hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome));

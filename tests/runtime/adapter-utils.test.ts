@@ -32,6 +32,34 @@ describe("adapter-utils", () => {
     expect(strip("ordinary user request")).toBe("ordinary user request");
   });
 
+  it("injects context into interactive OMP messages that carry richText", () => {
+    const section = (from: string, to: string) => OMP_INSTALLED_EXTENSION_SOURCE.slice(
+      OMP_INSTALLED_EXTENSION_SOURCE.indexOf(from),
+      OMP_INSTALLED_EXTENSION_SOURCE.indexOf(to),
+    );
+    const inject = runInNewContext([
+      section("const ONLYBOTS_CONTEXT_PREFIX", "const trace ="),
+      section("const buildInjectedUserText", "const parseJsonObject"),
+      "injectContextIntoLastUserMessage",
+    ].join("\n")) as (messages: unknown[], contextText: string) => Array<Record<string, unknown>>;
+    const image = { type: "image", data: "aW1n", mimeType: "image/png" };
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "earlier" }], richText: ["earlier"] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [{ type: "text", text: "now" }, image], richText: ["now"], attribution: "user" },
+    ];
+
+    const result = inject(messages, "saved finding");
+
+    expect(result.slice(0, 2)).toEqual(messages.slice(0, 2));
+    expect(result[2]).not.toHaveProperty("richText");
+    expect(result[2]).toMatchObject({ role: "user", attribution: "user" });
+    const content = result[2]!.content as Array<Record<string, unknown>>;
+    expect(content[0]!.text).toContain("saved finding");
+    expect(content.slice(1)).toEqual([{ type: "text", text: "now" }, image]);
+    expect(messages[2]).toHaveProperty("richText");
+  });
+
   it("keeps hosted lifecycle fields out of installed OMP prompts", () => {
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("injectedContext: \"\"");
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("contextText = renderHotMemoryFallback(hotMemorySnapshot)");
