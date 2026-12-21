@@ -32,6 +32,57 @@ describe("adapter-utils", () => {
     expect(strip("ordinary user request")).toBe("ordinary user request");
   });
 
+  it("injects context into interactive OMP messages that carry richText", () => {
+    const section = (from: string, to: string) => OMP_INSTALLED_EXTENSION_SOURCE.slice(
+      OMP_INSTALLED_EXTENSION_SOURCE.indexOf(from),
+      OMP_INSTALLED_EXTENSION_SOURCE.indexOf(to),
+    );
+    const inject = runInNewContext([
+      section("const ONLYBOTS_CONTEXT_PREFIX", "const trace ="),
+      section("const buildInjectedUserText", "const parseJsonObject"),
+      "injectContextIntoLastUserMessage",
+    ].join("\n")) as (messages: unknown[], contextText: string) => Array<Record<string, unknown>>;
+    const image = { type: "image", data: "aW1n", mimeType: "image/png" };
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "earlier" }], richText: ["earlier"] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [{ type: "text", text: "now" }, image], richText: ["now"], attribution: "user" },
+    ];
+
+    const result = inject(messages, "saved finding");
+
+    expect(result.slice(0, 2)).toEqual(messages.slice(0, 2));
+    expect(result[2]).not.toHaveProperty("richText");
+    expect(result[2]).toMatchObject({ role: "user", attribution: "user" });
+    const content = result[2]!.content as Array<Record<string, unknown>>;
+    expect(content[0]!.text).toContain("saved finding");
+    expect(content.slice(1)).toEqual([{ type: "text", text: "now" }, image]);
+    expect(messages[2]).toHaveProperty("richText");
+  });
+
+  it.each([
+    ["the directory override", "client", "client"],
+    ["the installed profile without an override", null, "work"],
+  ])("runs OMP sessions with %s", (_label, override, expected) => {
+    const start = OMP_INSTALLED_EXTENSION_SOURCE.indexOf("class OmpOnlyBotsRuntime {");
+    const classSource = OMP_INSTALLED_EXTENSION_SOURCE.slice(start, OMP_INSTALLED_EXTENSION_SOURCE.indexOf("\n}\n", start) + 3);
+    const Runtime = runInNewContext([
+      OMP_INSTALLED_EXTENSION_SOURCE.match(/^const pickString = .*$/m)![0],
+      `${classSource}\nOmpOnlyBotsRuntime`,
+    ].join("\n"), {
+      path,
+      fs: { existsSync: () => false },
+      PI_ADAPTER_MARKER: "marker",
+      readJson: () => ({ marker: "marker", profileName: "work" }),
+      loadStartupContextModule: () => ({
+        workspaceProfileForDirectory: (home: string, directory: string) =>
+          home === "/home/runtime" && directory === "/work/client" ? override : "wrong arguments",
+      }),
+    }) as new (options: Record<string, string>) => { profileName: string };
+
+    expect(new Runtime({ home: "/home/runtime", workspaceRoot: "/work/client" }).profileName).toBe(expected);
+  });
+
   it("keeps hosted lifecycle fields out of installed OMP prompts", () => {
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("injectedContext: \"\"");
     expect(OMP_INSTALLED_EXTENSION_SOURCE).toContain("contextText = renderHotMemoryFallback(hotMemorySnapshot)");

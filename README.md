@@ -135,6 +135,11 @@ preserves opt-outs. Use `--source-excerpts on` to explicitly enable capture
 for the selected scope. Checkpoints can still contain prompts and summaries.
 
 Other hosts use `crosshead quickstart --adapter pi|omp|hermes|opencode|agy`.
+OMP sessions follow the same `workspace profile set` overrides. After updating
+Crosshead, rerun `crosshead install omp` in each OMP project to refresh its
+extension, then restart OMP. Releases before 0.7.4 did not deliver recalled
+context to interactive OMP sessions.
+
 An autonomous agent without a coding host uses `--adapter none` and the plain
 CLI: `crosshead remember "<fact>"`, `crosshead memory hot` and
 `crosshead memory search "<query>"`.

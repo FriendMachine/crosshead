@@ -20,7 +20,12 @@ const OMP_ENVRC_END = "# <<< onlybots omp <<<";
 // boundary when materializing it so hosted lifecycle fields can never become
 // Pi-compatible model instructions. Exact replacements intentionally fail
 // closed if the generated template changes shape.
-export const hardenOmpExtensionSource = (source: string, pinnedRuntimeHome?: string, archiveRecall = true): string => {
+export const hardenOmpExtensionSource = (
+	source: string,
+	pinnedRuntimeHome?: string,
+	archiveRecall = true,
+	currentRelease = true,
+): string => {
 	const safeRuntimeHomeResolver = pinnedRuntimeHome
 		? `const resolveRuntimeHome = () => ${JSON.stringify(path.resolve(pinnedRuntimeHome))};`
 		: [
@@ -140,6 +145,42 @@ export const hardenOmpExtensionSource = (source: string, pinnedRuntimeHome?: str
 					'        contextText = [contextText, contextPack.verifiedArchiveContext].filter(Boolean).join("\\n\\n");',
 					"      }",
 					"      this.lastContextReadAt = observedAt;",
+				].join("\n"),
+			],
+		] as const : []),
+		...(currentRelease ? [
+			// Use the same per-directory profile override as the Claude Code and Codex hooks.
+			[
+				[
+					'    this.profileName = pickString(this.config.profileName, "default");',
+					'    this.adapterVersion = pickString(this.config.adapterVersion, "0.3.0");',
+					"    this.startupContext = loadStartupContextModule(home, workspaceRoot);",
+				].join("\n"),
+				[
+					'    this.adapterVersion = pickString(this.config.adapterVersion, "0.3.0");',
+					"    this.startupContext = loadStartupContextModule(home, workspaceRoot);",
+					"    this.profileName = pickString(",
+					"      this.startupContext?.workspaceProfileForDirectory?.(home, workspaceRoot),",
+					'      pickString(this.config.profileName, "default"),',
+					"    );",
+				].join("\n"),
+			],
+			// Interactive OMP renders a user message from richText when it is present and keeps only the
+			// attachments from content, so context added to content alone never reaches the model.
+			[
+				[
+					"  return messages.map((message, index) =>",
+					'    index === userIndex && message && typeof message === "object"',
+					"      ? { ...message, content: injectContextIntoContent(message.content, contextText) }",
+					"      : message,",
+					"  );",
+				].join("\n"),
+				[
+					"  return messages.map((message, index) => {",
+					'    if (index !== userIndex || !message || typeof message !== "object") return message;',
+					"    const { richText: _richText, ...rest } = message;",
+					"    return { ...rest, content: injectContextIntoContent(message.content, contextText) };",
+					"  });",
 				].join("\n"),
 			],
 		] as const : []),
@@ -428,11 +469,16 @@ export const uninstallOmpProjectAdapter = async (
 	const removedFiles: string[] = [];
 	const updatedFiles: string[] = [];
 
-	const expectedExtension = hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome);
+	// Current source first, then the versions earlier releases installed.
+	const managedExtensions = [
+		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome),
+		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, false),
+		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false, false),
+	];
 	if (existsSync(extensionFile)) {
 		assertManagedFilePath(extensionFile, workspaceRoot);
 		const installed = readFileSync(extensionFile, "utf8");
-		if (installed !== expectedExtension && installed !== hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false)) {
+		if (!managedExtensions.includes(installed)) {
 			throw new Error(`Refusing to remove modified OMP extension: ${extensionFile}`);
 		}
 	}
