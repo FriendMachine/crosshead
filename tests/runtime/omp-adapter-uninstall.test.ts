@@ -46,12 +46,13 @@ describe("OMP project adapter uninstall", () => {
 	});
 
 	it.each([
-		["without archive recall", false],
-		["that kept richText", true],
-	])("removes a managed extension from an earlier release %s", async (_label, archiveRecall) => {
+		["without archive recall", false, false],
+		["that kept richText", true, false],
+		["that saved every model call", true, true],
+	])("removes a managed extension from an earlier release %s", async (_label, archiveRecall, currentRelease) => {
 		const { runtimeHome, workspaceRoot, ompBinary } = fixture();
 		const installed = await installOmpProjectAdapter({ home: runtimeHome, workspaceRoot, ompBinary });
-		writeFileSync(installed.extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, archiveRecall, false));
+		writeFileSync(installed.extensionFile, hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, archiveRecall, currentRelease, false));
 
 		await uninstallOmpProjectAdapter({ home: runtimeHome, workspaceRoot });
 		expect(existsSync(installed.extensionFile)).toBe(false);
@@ -132,10 +133,11 @@ it("passes only daemon-verified archive context to the installed Oh My Pi extens
 	const handlers = new Map<string, ContextHook>();
 	extension({ on: (event: string, handler: ContextHook) => handlers.set(event, handler), registerCommand: vi.fn() });
 	const invoke = async () => {
-		const result = await handlers.get("context")!(
-			{ messages: [{ role: "user", content: "Resume the payment retries" }] },
-			{ cwd: workspaceRoot, ui: { notify: message => { throw new Error(message); } } },
-		);
+		const event = { messages: [{ role: "user", content: "Resume the payment retries" }] };
+		const ctx = { cwd: workspaceRoot, ui: { notify: (message: string) => { throw new Error(message); } } };
+		await handlers.get("before_agent_start")!(event, ctx);
+		const result = await handlers.get("context")!(event, ctx);
+		await handlers.get("agent_end")!(event, ctx);
 		return result?.messages[0]?.content;
 	};
 	const baseline = await invoke();

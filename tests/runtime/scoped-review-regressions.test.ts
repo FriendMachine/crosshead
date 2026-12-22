@@ -442,3 +442,19 @@ it.each(["codex", "claude-code"] as const)("refuses a %s private fallback inside
     expect(existsSync(path.join(f.paths.config, "workspace-hooks.json"))).toBe(false);
   }
 });
+
+it("reports workspace-managed Codex hooks as healthy and still reports missing files", async () => {
+  const f = fixture(); await profile(f.home, "work");
+  const checks = () => {
+    const report = JSON.parse(f.run("doctor", "--profile", "work", "--json").stdout) as { checks: { id: string; ok: boolean; message: string }[] };
+    return Object.fromEntries(report.checks.map(check => [check.id, check]));
+  };
+  f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "work", "--no-start");
+  f.cli("install", "codex", "--codex-home", f.codexHome, "--codex-bin", process.execPath, "--profile", "work");
+  const found = checks();
+  expect(existsSync(path.join(f.codexHome, "skills/crosshead-bootstrap/SKILL.md"))).toBe(false);
+  expect(found.integrity).toMatchObject({ ok: true });
+  expect(found.adapter_codex_automation).toMatchObject({ ok: true, message: expect.stringContaining("workspace-managed hooks") });
+  rmSync(path.join(f.home, "bin", "crosshead-codex-hook"));
+  expect(checks().integrity).toMatchObject({ ok: false, message: expect.stringContaining("crosshead-codex-hook") });
+});
