@@ -3,6 +3,7 @@ import path from "path";
 
 import { assertManagedFilePath, parseArgs, shellQuote, writeManagedFile } from "./adapter-utils";
 import { OMP_EXTENSION_SOURCE } from "./omp-extension-template";
+import { OMP_TURN_LIFECYCLE_END, OMP_TURN_LIFECYCLE_SOURCE, OMP_TURN_LIFECYCLE_START } from "./omp-turn-lifecycle";
 import {
 	installPiAdapter,
 	ONLYBOTS_PI_ADAPTER_VERSION,
@@ -25,6 +26,7 @@ export const hardenOmpExtensionSource = (
 	pinnedRuntimeHome?: string,
 	archiveRecall = true,
 	currentRelease = true,
+	saveRequestOnce = currentRelease,
 ): string => {
 	const safeRuntimeHomeResolver = pinnedRuntimeHome
 		? `const resolveRuntimeHome = () => ${JSON.stringify(path.resolve(pinnedRuntimeHome))};`
@@ -184,6 +186,13 @@ export const hardenOmpExtensionSource = (
 				].join("\n"),
 			],
 		] as const : []),
+		...(saveRequestOnce ? [
+			[
+				"  completeTurn({ turnId, packId, goal, summary, transcript }) {",
+				"  completeTurn({ turnId, packId, goal, summary, transcript, taskSucceeded }) {",
+			],
+			["          taskSucceeded: true,", "          taskSucceeded,"],
+		] as const : []),
 	];
 	let hardened = source;
 	for (const [unsafe, safe] of replacements) {
@@ -191,6 +200,14 @@ export const hardenOmpExtensionSource = (
 			throw new Error("OMP extension template changed before prompt-boundary hardening was applied");
 		}
 		hardened = hardened.replace(unsafe, safe);
+	}
+	if (saveRequestOnce) {
+		const start = hardened.indexOf(OMP_TURN_LIFECYCLE_START);
+		const end = hardened.indexOf(OMP_TURN_LIFECYCLE_END, start);
+		if (start === -1 || end === -1) {
+			throw new Error("OMP extension template changed before the turn lifecycle was applied");
+		}
+		hardened = hardened.slice(0, start) + OMP_TURN_LIFECYCLE_SOURCE + hardened.slice(end);
 	}
 	return hardened;
 };
@@ -472,6 +489,7 @@ export const uninstallOmpProjectAdapter = async (
 	// Current source first, then the versions earlier releases installed.
 	const managedExtensions = [
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome),
+		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, true, false),
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, false),
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false, false),
 	];

@@ -97,6 +97,19 @@ describe("scheduled dreaming from hot-sync turns", () => {
 		await resumed.stop();
 	});
 
+	it("archives a completed turn once when its completion repeats", async () => {
+		const h = harness("auto");
+		const entries = () => h.queue().flatMap((item: { payload: { items: { role: string; content: string }[] } }) => item.payload.items)
+			.filter((entry: { role: string }) => entry.role === "user");
+		const manager = h.manager();
+		await manager.handleEvent({ ...h.event, eventId: "first" });
+		await h.manager().handleEvent({ ...h.event, eventId: "repeat" });
+		expect(entries()).toHaveLength(1);
+		await manager.handleEvent({ ...h.event, eventId: "same-words-later", turnId: "next" });
+		expect(entries()).toHaveLength(2);
+		await manager.stop();
+	});
+
 	it("keeps auto transcripts separate from the outcome and preserves a real pack's provenance", async () => {
 		const h = harness("auto");
 		const payload = { ...h.event.payload, packId: "verified-pack" };
