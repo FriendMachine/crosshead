@@ -1,3 +1,4 @@
+import { SAFE_GIT_ARGS } from "./safe-git";
 import { createHash } from "crypto";
 import { execFileSync } from "child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "fs";
@@ -69,7 +70,7 @@ export const hashFile = (root: string, relative: string): string | null => {
 export const readWorkspaceGitState = (workspaceRoot: string): WorkspaceGitState | null => {
   let output: string;
   try {
-    output = execFileSync("git", ["-C", workspaceRoot, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"], {
+    output = execFileSync("git", [...SAFE_GIT_ARGS, "-C", workspaceRoot, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"], {
       encoding: "utf8", timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     });
@@ -148,7 +149,7 @@ export const sourceFilePath = (source: string): string | null => {
 const isAncestor = (workspaceRoot: string, ancestor: string, descendant: string): boolean => {
   if (!SHA.test(ancestor) || !SHA.test(descendant)) return false;
   try {
-    execFileSync("git", ["-C", workspaceRoot, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore", timeout: GIT_TIMEOUT_MS });
+    execFileSync("git", [...SAFE_GIT_ARGS, "-C", workspaceRoot, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore", timeout: GIT_TIMEOUT_MS });
     return true;
   } catch {
     return false;

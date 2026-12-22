@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import os from "os";
 import path from "path";
+import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildContinuityGovernorState } from "../../src/runtime/continuity-governor";
@@ -37,7 +38,7 @@ afterEach(() => {
   }
 });
 
-const buildHarness = (memoryMode: RuntimeLifecycleMemoryMode): Harness => {
+const buildHarness = (memoryMode: RuntimeLifecycleMemoryMode, identity = { nsec: "nsec1unused", npub: "npub1lifecycletest" }): Harness => {
   const home = mkdtempSync(path.join(os.tmpdir(), "onlybots-lifecycle-engine-"));
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
   const stateDir = path.join(home, "state");
@@ -45,11 +46,11 @@ const buildHarness = (memoryMode: RuntimeLifecycleMemoryMode): Harness => {
   const profile: RuntimeLifecycleProfile = {
     name: "default",
     apiBase: "http://127.0.0.1:9",
-    npub: "npub1lifecycletest",
+    npub: identity.npub,
     memoryMode,
     features: { coldSync: false, autoWarmPromotion: false },
   };
-  const secret: RuntimeLifecycleSecret = { nsec: "nsec1unused", session: null };
+  const secret: RuntimeLifecycleSecret = { nsec: identity.nsec, session: null };
 
   let health: RuntimeLifecycleHealthState = {
     queueDepth: 0,
@@ -91,6 +92,20 @@ const buildHarness = (memoryMode: RuntimeLifecycleMemoryMode): Harness => {
 };
 
 describe("RuntimeLifecycleManager", () => {
+  it("removes a credential from a prompt and reply before anything is written to disk", async () => {
+    const key = generateSecretKey();
+    const { manager, stateDir } = buildHarness("auto", { nsec: nip19.nsecEncode(key), npub: nip19.npubEncode(getPublicKey(key)) });
+    const secret = ["sk", "live", "a1b2c3d4e5f6g7h8i9j0k1l2"].join("_");
+    for (const type of ["turn.started", "turn.completed"] as const) {
+      await manager.handleEvent({ eventId: `evt-${type}`, runtime: "claude-code", type, sessionId: "s", turnId: "t",
+        payload: { goal: `deploy with ${secret}`, summary: `used ${secret}`, transcript: [{ role: "user", content: `deploy with ${secret}` }, { role: "assistant", content: `used ${secret}` }] } });
+    }
+    const files = readdirSync(stateDir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+    const saved = files.map(entry => readFileSync(path.join(entry.parentPath, entry.name), "utf8")).join("\n");
+    expect(saved).toContain("deploy with [redacted credential]");
+    expect(saved).not.toContain(secret);
+  });
+
   it("records events and mode_skip actions for memoryMode off, and persists them to activity", async () => {
     const { manager, stateDir } = buildHarness("off");
 

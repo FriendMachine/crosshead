@@ -1,3 +1,4 @@
+import { quoteHeadings } from "./quote-headings";
 import { createHash } from "crypto";
 import { compactContinuitySummary } from "./summary-compaction";
 import { checkBasis, classifyFinding } from "./finding-basis";
@@ -347,8 +348,10 @@ const memoized = (here: HotRenderWorkspace, key: string, compute: () => string):
   return here.memo.get(key)!;
 };
 
-export const renderHotCheckpoints = (entries: SelectedHotCheckpoint[], maxLength = HOT_CONTEXT_LIMIT, here?: HotRenderWorkspace): string => {
-  if (entries.length === 0) return "";
+export const renderHotCheckpoints = (saved: SelectedHotCheckpoint[], maxLength = HOT_CONTEXT_LIMIT, here?: HotRenderWorkspace): string => {
+  if (saved.length === 0) return "";
+  const entries = saved.map(entry => ({ ...entry, goal: quoteHeadings(entry.goal), summary: quoteHeadings(entry.summary),
+    ...(entry.earlierFindings ? { earlierFindings: entry.earlierFindings.map(prior => ({ ...prior, summary: quoteHeadings(prior.summary) })) } : {}) }));
   let remaining = maxLength;
   const parts: string[] = [];
   // Conditional sentences, one case each: they are easier to apply than a ranking rule.

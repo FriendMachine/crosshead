@@ -1,3 +1,4 @@
+import { quoteHeadings } from "./quote-headings";
 import { createHash } from "crypto";
 import { closeSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync, readFileSync } from "fs";
 import path from "path";
@@ -54,7 +55,13 @@ export const credentialLikeContent = (value: string): boolean => [
   /\b(?:gh[opusr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b/i,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/i,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:[^\s/@]+@/i,
+  /\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{20,}|npm_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{35})/,
+  /\bhooks\.slack\.com\/services\/[A-Za-z0-9/]{20,}/i,
+  /\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
+  // Environment-style names: a long mixed value for a key, any plain value for a password.
+  /\b[A-Z0-9_]*_(?:KEY|SK|SK_HEX)["']?\s*[:=]\s*["']?(?=[A-Za-z0-9_+/=-]*\d)(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}/,
+  /\b(?:[A-Z0-9_]+_)?(?:PASS|PWD|PASSWORD)["']?\s*=\s*["']?[^\s"'$<{(]{6,}/,
   /\b(?:aws_secret_access_key|aws_session_token|database_url|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|api[_-]?key|password|passwd|auth[_-]?token|github[_-]?token|gitlab[_-]?token|[a-z0-9_]*(?:secret|token|credential)[a-z0-9_]*)["']?\s*[:=]\s*["']?[^\s"']{8,}/i,
 ].some((pattern) => pattern.test(value));
 
@@ -211,11 +218,17 @@ const toolCallQuotes = (
   // (and as failed when it was), so it is never read as a file or as success.
   let rest = result;
   for (const file of recovered) rest = rest.split(file.text).join("\n");
-  rest = rest.replace(/\n{3,}/g, "\n\n").trim();
+  rest = withoutPrivateFileLines(rest).replace(/\n{3,}/g, "\n\n").trim();
   const enough = recovered.length ? Math.max(MIN_COMMAND_OUTPUT_CHARS * 3, Math.floor(result.length * 0.2)) : MIN_COMMAND_OUTPUT_CHARS;
   const command = rest.length >= enough ? commandOutputSource(call.name, call.args, workspaceRoot) : null;
   return command ? [...recovered, { source: unsuccessful ? `${command} (exited non-zero)` : command, text: rest }] : recovered;
 };
+
+/** Drop `path:line` output lines (grep, rg) that quote a private file such as .env. */
+const withoutPrivateFileLines = (output: string): string => output.split("\n").filter(line => {
+  const file = /^([^\s:]+)(?::|-\d+-)/.exec(line)?.[1];
+  return !file || !privateEvidencePath(file);
+}).join("\n");
 
 const outputText = (value: unknown): string => {
   if (typeof value === "string") return value;
@@ -431,8 +444,9 @@ export const renderTaskEvidence = (evidence: TaskEvidence, maxChars: number, goa
     const heading = `Source ${JSON.stringify(source.source)}${conflict ? " [multiple observed versions; reconcile]" : ""}${mark}:\n`;
     const available = remaining - heading.length - 40;
     if (available < 100) break;
-    const content = source.text.slice(0, available);
-    const ending = source.truncated || content.length < source.text.length ? "\n[excerpt incomplete]" : "";
+    const quoted = quoteHeadings(source.text);
+    const content = quoted.slice(0, available);
+    const ending = source.truncated || content.length < quoted.length ? "\n[excerpt incomplete]" : "";
     lines.push(`${heading}${content}${ending}`);
     remaining -= heading.length + content.length + ending.length + 1;
   }

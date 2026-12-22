@@ -1,3 +1,4 @@
+import { SAFE_GIT_ARGS } from "./safe-git";
 import { isRuntimeProfileForBinding } from "./runtime-profile-validation";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -140,9 +141,9 @@ const canonicalPlannedPath = (target: string): string => {
 const projectHookPath = (host: HookHost): string => host === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json";
 const projectGitInfo = (root: string): { tracked: Set<string>; ignore: { file: string; root: string } } | null => {
   try {
-    const tracked = execFileSync("git", ["-C", root, "ls-files", "-z", "--", ...hosts.map(projectHookPath)],
+    const tracked = execFileSync("git", [...SAFE_GIT_ARGS, "-C", root, "ls-files", "-z", "--", ...hosts.map(projectHookPath)],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
-    const exclude = execFileSync("git", ["-C", root, "rev-parse", "--git-path", "info/exclude"],
+    const exclude = execFileSync("git", [...SAFE_GIT_ARGS, "-C", root, "rev-parse", "--git-path", "info/exclude"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim();
     if (!exclude) return null;
     const file = path.resolve(root, exclude);
