@@ -450,7 +450,7 @@ it("reports workspace-managed Codex hooks as healthy and still reports missing f
     return Object.fromEntries(report.checks.map(check => [check.id, check]));
   };
   f.cli("quickstart", "--scope", "project", "--adapter", "both", "--profile", "work", "--no-start");
-  f.cli("install", "codex", "--codex-home", f.codexHome, "--profile", "work");
+  f.cli("install", "codex", "--codex-home", f.codexHome, "--codex-bin", process.execPath, "--profile", "work");
   const found = checks();
   expect(existsSync(path.join(f.codexHome, "skills/crosshead-bootstrap/SKILL.md"))).toBe(false);
   expect(found.integrity).toMatchObject({ ok: true });
