@@ -1,3 +1,4 @@
+import { SAFE_GIT_ARGS } from "./safe-git";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -115,7 +116,7 @@ export function reviewDecisions(config: HotSyncConfig, workspace: string, reques
   const cwd = workspace.slice(5);
   const env = {...process.env, GIT_OPTIONAL_LOCKS:"0" } as NodeJS.ProcessEnv;
   for (const key of ["GIT_INDEX_FILE","GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR"]) delete env[key];
-  const git = async (...args:string[]) => (await execute("git",["--no-pager","-c","core.fsmonitor=false","-c","diff.relative=true","--literal-pathspecs",...args],
+  const git = async (...args:string[]) => (await execute("git",["--no-pager",...SAFE_GIT_ARGS,"-c","diff.relative=true","--literal-pathspecs",...args],
     {cwd,env,timeout:450,maxBuffer:512*1024,encoding:"utf8"})).stdout;
   return (async () => {
     try {

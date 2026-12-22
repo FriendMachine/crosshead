@@ -1,3 +1,4 @@
+import { quoteHeadings } from "./quote-headings";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -51,7 +52,7 @@ export const archivePackId = (value: unknown): string | null =>
 	typeof value === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(value) ? value : null;
 
 export function renderArchiveRecall(snapshot: ArchiveRecallSnapshot): string {
-	return [HEADER, ...snapshot.sources.map(({ id, content }) => `[${id}]\n${content}`)].join("\n\n");
+	return [HEADER, ...snapshot.sources.map(({ id, content }) => `[${id}]\n${quoteHeadings(content)}`)].join("\n\n");
 }
 
 export function archiveRecallIsIncomplete(value: unknown): boolean {

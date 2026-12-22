@@ -1,3 +1,4 @@
+import { SAFE_GIT_ARGS } from "./safe-git";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -99,7 +100,7 @@ export class HotSyncManager {
 		const root = raw.startsWith("repo:") ? raw.slice(5) : raw;
 		if (path.isAbsolute(root))
 			try {
-				remote = canonicalGitRemote(execFileSync("git", ["-C", root, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] }));
+				remote = canonicalGitRemote(execFileSync("git", [...SAFE_GIT_ARGS, "-C", root, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] }));
 			}
 			catch { }
 		const id = this.digest(remote ? `git:${remote}` : `local:${raw}`);

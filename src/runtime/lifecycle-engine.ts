@@ -1,3 +1,4 @@
+import { redactCredentialsDeep } from "./redact-credentials";
 import {
   ARCHIVE_RECALL_BUDGET, archiveApprovalFitsScope, archivePackId, dropCachedArchiveRecall, findArchiveRecallApproval, readArchiveRecallSnapshot,
   readCachedArchiveRecall, writeCachedArchiveRecall,
@@ -3185,7 +3186,8 @@ export class RuntimeLifecycleManager {
       turnId: request.turnId ?? null,
       type: request.type,
       occurredAt: parseIsoOrNow(request.occurredAt, this.now),
-      payload: request.payload ?? {},
+      // Prompts, replies and transcripts are saved from here on: event log, hot memory, upload queue.
+      payload: redactCredentialsDeep(request.payload ?? {}),
       metadata: request.metadata ?? {},
     };
   }
