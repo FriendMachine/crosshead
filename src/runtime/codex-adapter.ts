@@ -765,7 +765,8 @@ export const installCodexAdapter = async (options: CodexAdapterInstallOptions): 
   chmodSync(adapterPaths.codexLaunchWrapperFile, 0o755);
 
   const managedFiles = [
-    adapterPaths.skillFile,
+    // Workspace-managed hooks do not write the skill, so list it only when an earlier install left one.
+    ...(!scopedPolicy || existsSync(adapterPaths.skillFile) ? [adapterPaths.skillFile] : []),
     adapterPaths.configFile,
     ...(writeLegacy || (legacyPresent && !migrateLegacy) ? [adapterPaths.hooksFile] : []),
     adapterPaths.wrapperFile,

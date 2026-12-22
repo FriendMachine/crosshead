@@ -25,6 +25,7 @@ import {
 	type ContinuityGovernorState,
 } from "./continuity-governor";
 import { nowIso } from "./adapter-utils";
+import { readWorkspaceHookPolicy } from "./workspace-hooks";
 import {
 	configFile,
 	continuityGovernorFile,
@@ -112,7 +113,20 @@ const summarizeLifecycle = (paths: RuntimePaths): RuntimeStatus["lifecycle"] => 
 	};
 };
 
-export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): RuntimeDoctorCheck => {
+/** Hosts whose hooks the workspace policy registers; the <host>_hooks doctor check verifies those files. */
+const workspaceManagedHookHosts = (paths: RuntimePaths): Set<string> => {
+	try {
+		return new Set(readWorkspaceHookPolicy(paths)?.bindings.map((binding) => binding.host) ?? []);
+	} catch {
+		return new Set();
+	}
+};
+
+export const evaluateAdapterAutomation = (
+	adapter: RuntimeAdapterRecord,
+	workspaceHookHosts: ReadonlySet<string> = new Set(),
+): RuntimeDoctorCheck => {
+	const workspaceHooks = workspaceHookHosts.has(adapter.name);
 	const managedFiles = new Set(adapter.managedFiles);
 	const hasManagedFile = (predicate: (filePath: string) => boolean): boolean =>
 		[...managedFiles].some((filePath) => predicate(filePath));
@@ -125,7 +139,7 @@ export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): Runtim
 		const requirements = [
 			{ label: "repo-local codex launcher", ok: hasManagedFile(basename("codex")) },
 			{ label: "Codex hook wrapper", ok: (hasManagedFile(basename("crosshead-codex-hook")) || hasManagedFile(basename("onlybots-codex-hook"))) },
-			{ label: "Codex hooks.json", ok: pluginMode("codex-adapter.json") || hasManagedFile((filePath) => path.basename(filePath) === "hooks.json") },
+			{ label: "Codex hooks.json", ok: workspaceHooks || pluginMode("codex-adapter.json") || hasManagedFile((filePath) => path.basename(filePath) === "hooks.json") },
 		];
 		const missing = requirements.filter((entry) => !entry.ok).map((entry) => entry.label);
 		return {
@@ -135,7 +149,9 @@ export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): Runtim
 				adapter.status === "failed"
 					? `Codex automatic integration is broken: ${adapter.lastError ?? "adapter attach failed"}.`
 					: missing.length === 0
-						? pluginMode("codex-adapter.json")
+						? workspaceHooks
+							? "Codex automatic integration uses workspace-managed hooks (see codex_hooks)."
+							: pluginMode("codex-adapter.json")
 							? "Codex automatic integration uses the Crosshead plugin's hooks (see codex_hooks)."
 							: "Codex automatic integration is healthy through the repo-local launcher and managed hooks."
 						: `Codex automatic integration is degraded; missing ${missing.join(", ")}.`,
@@ -149,6 +165,7 @@ export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): Runtim
 			{
 				label: "project Claude settings hooks",
 				ok:
+					workspaceHooks ||
 					pluginMode("claude-code-adapter.json") ||
 					hasManagedFile((filePath) => path.basename(filePath) === "settings.json" && filePath.includes(`${path.sep}.claude${path.sep}`)),
 			},
@@ -161,7 +178,9 @@ export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): Runtim
 				adapter.status === "failed"
 					? `Claude Code automatic integration is broken: ${adapter.lastError ?? "adapter attach failed"}.`
 					: missing.length === 0
-						? pluginMode("claude-code-adapter.json")
+						? workspaceHooks
+							? "Claude Code automatic integration uses workspace-managed hooks (see claude_code_hooks)."
+							: pluginMode("claude-code-adapter.json")
 							? "Claude Code automatic integration uses the Crosshead plugin's hooks (see claude_code_hooks)."
 							: "Claude Code automatic integration is healthy through repo-local project hooks and the managed claude launcher."
 						: `Claude Code automatic integration is degraded; missing ${missing.join(", ")}.`,
@@ -192,11 +211,14 @@ export const evaluateAdapterAutomation = (adapter: RuntimeAdapterRecord): Runtim
 	};
 };
 
-const buildContinuityHostCapabilities = (adapter: RuntimeAdapterRecord): ContinuityPolicyHostCapabilities | null => {
+const buildContinuityHostCapabilities = (
+	adapter: RuntimeAdapterRecord,
+	workspaceHookHosts: ReadonlySet<string>,
+): ContinuityPolicyHostCapabilities | null => {
 	if (!RUNTIME_ADAPTER_NAMES.includes(adapter.name as RuntimeAdapterName)) {
 		return null;
 	}
-	const automation = evaluateAdapterAutomation(adapter);
+	const automation = evaluateAdapterAutomation(adapter, workspaceHookHosts);
 	if (adapter.name === "codex") {
 		return {
 			host: "codex",
@@ -233,10 +255,12 @@ const buildContinuityHostCapabilities = (adapter: RuntimeAdapterRecord): Continu
 	};
 };
 
-const listContinuityHostCapabilities = (paths: RuntimePaths): ContinuityPolicyHostCapabilities[] =>
-	listAdapterRecords(paths)
-		.map((adapter) => buildContinuityHostCapabilities(adapter))
+const listContinuityHostCapabilities = (paths: RuntimePaths): ContinuityPolicyHostCapabilities[] => {
+	const workspaceHookHosts = workspaceManagedHookHosts(paths);
+	return listAdapterRecords(paths)
+		.map((adapter) => buildContinuityHostCapabilities(adapter, workspaceHookHosts))
 		.filter((entry): entry is ContinuityPolicyHostCapabilities => entry !== null);
+};
 
 const relevantContinuityConflictKeys = (
 	inspection: ContinuityPolicyInspection,
@@ -632,7 +656,8 @@ export const buildDoctorReport = async (paths: RuntimePaths, profileName?: strin
 	});
 
 	if (status.hotSync) checks.push({id:"hot_sync",ok:status.hotSync.state !== "needs_attention",message:JSON.stringify(status.hotSync)});
-	const adapterChecks = status.adapters.map((adapter) => evaluateAdapterAutomation(adapter));
+	const workspaceHookHosts = workspaceManagedHookHosts(paths);
+	const adapterChecks = status.adapters.map((adapter) => evaluateAdapterAutomation(adapter, workspaceHookHosts));
 	checks.push(...adapterChecks);
 
 	return {
