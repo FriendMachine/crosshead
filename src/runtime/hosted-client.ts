@@ -1381,6 +1381,10 @@ export class HostedOnlyBotsClient {
     await this.ensureSession();
     return (await this.request<{version:number;enabled:boolean}>("/memory/hot-sync/capabilities",{auth:true,timeoutMs:5000})).data;
   }
+  async suggestProjectNames(names: Array<{workspace_id:string;name:string}>): Promise<void> {
+    await this.ensureSession();
+    await this.request("/memory/hot-sync/project-names", {method:"PUT",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,names}});
+  }
   async readHotSync(namespace: string, scope: string, known?: HotSyncSnapshot): Promise<HotSyncSnapshot> {
     await this.ensureSession();
     const response=await this.request<HotSyncSnapshot>(`/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`, {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers:known && known.revision>0?{"if-none-match":hotSyncEtag(this.config.npub,known)}:undefined});

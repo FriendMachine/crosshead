@@ -181,6 +181,12 @@ local stores.
 Git workspaces use an identity-keyed digest of a sanitized origin remote, so
 SSH and HTTPS clones of the same repository map together. Paths, remote
 credentials, and explicit workspace labels are not uploaded as workspace IDs.
+
+So that your console can show readable projects, the client separately sends a
+short name for each project that has synced steps: the `workspace link` name, or
+the project's folder name. It never sends a path or your home folder's name. A
+name you set in the console always wins. Set `CROSSHEAD_SHARE_PROJECT_NAMES=false`
+in the daemon's environment to send no names.
 For a project without a matching remote, link each clone before capturing:
 
 ```sh
