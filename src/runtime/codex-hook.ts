@@ -438,6 +438,7 @@ export const runOnlyBotsCodexHookCli = async (
       paths, profileName, host: "codex", hostHome: resolveCodexHome(hostHome), workspace: workspaceId,
       session: pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]),
       file: pickString(payload, ["transcript_path", "transcriptPath", "conversation_path", "conversationPath"]),
+      prompt: pickString(payload, ["prompt", "goal", "user_prompt", "userPrompt"]),
     });
   }
   if (memoryOff) return;

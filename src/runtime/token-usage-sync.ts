@@ -5,12 +5,14 @@ import type { RuntimeProfile } from "./local-runtime";
 import { isRuntimeProfileName } from "./runtime-env";
 import { isSessionWriteStale, loadProfile, loadSecret, saveSecret, type RuntimePaths } from "./runtime-persistence";
 import { isRuntimeProfileForBinding } from "./runtime-profile-validation";
-import { confirmUsageSync, prepareUsageSync, usageSyncIsCurrent } from "./token-usage";
+import { backfillFinishedRequests, confirmUsageSync, prepareUsageSync, usageSyncIsCurrent } from "./token-usage";
 
 export const canSyncTokenUsage = (profile: RuntimeProfile): boolean => !isLocalOnlyRuntimeProfile(profile);
 
 export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfile, force = false, signal?: AbortSignal): Promise<boolean> => {
 	if (!canSyncTokenUsage(profile) || signal?.aborted) return false;
+	// Best effort: a damaged event log must not stop token totals from syncing.
+	await backfillFinishedRequests(paths, profile, Date.now()).catch(() => undefined);
 	const pending = await prepareUsageSync(paths, profile, Date.now(), force);
 	if (!pending || signal?.aborted) return false;
 	const { snapshot, digest } = pending;
@@ -22,6 +24,7 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 		const client = new HostedOnlyBotsClient({
 			apiBase: profile.apiBase, npub: profile.npub, nsec: secret.nsec, session: bound(secret.session) ? secret.session : null,
 		});
+		let sentCounts = true;
 		const upload = async () => {
 			const session = await client.ensureSession(signal);
 			if (!await usageSyncIsCurrent(paths, profile, snapshot) || signal?.aborted) return;
@@ -32,7 +35,15 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 				(!bound(saved.session) || !isSessionWriteStale(saved.session, session))) {
 				saveSecret(paths, profile.name, { ...saved, session });
 			}
-			return client.putTokenUsage(snapshot, signal);
+			try {
+				return await client.putTokenUsage(snapshot, signal);
+			} catch (error) {
+				// A server that predates request counts rejects the whole snapshot, so send it the token totals alone.
+				if (!(error instanceof HostedOnlyBotsRequestError) || error.status !== 400) throw error;
+				sentCounts = false;
+				const { requests: _requests, ...tokens } = snapshot;
+				return client.putTokenUsage(tokens, signal);
+			}
 		};
 
 		let result;
@@ -49,7 +60,7 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 				status: 409, code: "usage_revision_stale", message: "The server already has a newer usage snapshot.",
 			});
 		}
-		await confirmUsageSync(paths, profile, snapshot, { digest });
+		await confirmUsageSync(paths, profile, snapshot, { digest: sentCounts ? digest : "" }); // Offer the counts again next time.
 		return true;
 	} catch (error) {
 		if (signal?.aborted) return false;

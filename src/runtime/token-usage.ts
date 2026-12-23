@@ -5,7 +5,8 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { assertManagedFilePath } from "./adapter-utils";
 import type { UsageSnapshot } from "../protocol/token-usage";
 import type { RuntimeProfile } from "./local-runtime";
-import { loadProfile, writeRuntimeLog, type RuntimePaths } from "./runtime-persistence";
+import { finishedTurns, isPersonRequest } from "./finished-requests";
+import { lifecycleEventsFile, loadProfile, writeRuntimeLog, type RuntimePaths } from "./runtime-persistence";
 import { isRuntimeProfileForBinding } from "./runtime-profile-validation";
 import { scanUsageSource, usageKey, usageSources, type TokenCounts, type UsageCursor, type UsageHost } from "./token-usage-transcript";
 
@@ -42,6 +43,27 @@ const schema = `
 	) STRICT;
 	CREATE INDEX IF NOT EXISTS usage_date ON usage_events (at);
 `;
+
+// Separate from the main schema so ledgers created by older clients gain it on their next write.
+const requestSchema = `
+	CREATE TABLE IF NOT EXISTS usage_requests (
+		id TEXT PRIMARY KEY,
+		session TEXT NOT NULL,
+		harness TEXT NOT NULL,
+		finished_at INTEGER
+	) STRICT;
+	CREATE INDEX IF NOT EXISTS usage_request_session ON usage_requests (session, finished_at);
+	CREATE TABLE IF NOT EXISTS usage_request_log (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		since INTEGER NOT NULL,
+		backfilled INTEGER NOT NULL DEFAULT 0
+	) STRICT;
+`;
+const openRequests = (db: DatabaseSync, now: number): { since: number; backfilled: number } => {
+	db.exec(requestSchema);
+	db.prepare("INSERT OR IGNORE INTO usage_request_log (id, since) VALUES (1, ?)").run(now);
+	return db.prepare("SELECT since, backfilled FROM usage_request_log WHERE id = 1").get() as { since: number; backfilled: number };
+};
 
 const usageFile = (paths: RuntimePaths, profile: ProfileIdentity): string =>
 	path.join(paths.state, "usage", `${usageKey(profile.name, profile.npub)}.sqlite`);
@@ -144,6 +166,7 @@ type CaptureInput = {
 	workspace: string;
 	session: string | null;
 	file: string | null;
+	prompt?: string | null;
 };
 
 export const recordTokenUsageHook = async (input: CaptureInput): Promise<void> => {
@@ -160,12 +183,19 @@ export const recordTokenUsageHook = async (input: CaptureInput): Promise<void> =
 				const since = enabledAt(db);
 				if (since === null || at < since) return;
 				const sessionKey = usageKey(host, session);
+				openRequests(db, at);
 				if (phase === "start") {
+					if (isPersonRequest(input.prompt)) {
+						// A message typed mid-turn steers the same request, so a session has at most one open.
+						db.prepare("DELETE FROM usage_requests WHERE session = ? AND finished_at IS NULL").run(sessionKey);
+						db.prepare("INSERT OR IGNORE INTO usage_requests VALUES (?, ?, ?, NULL)").run(usageKey(sessionKey, at), sessionKey, host);
+					}
 					db.prepare("INSERT OR REPLACE INTO usage_turns VALUES (?, ?)").run(sessionKey, at);
 					return;
 				}
 				const started = db.prepare("SELECT started_at FROM usage_turns WHERE session = ?").get(sessionKey)?.started_at;
 				if (typeof started !== "number" || started < since || !file) return;
+				db.prepare("UPDATE usage_requests SET finished_at = ? WHERE session = ? AND finished_at IS NULL").run(at, sessionKey);
 				const readCursor = db.prepare("SELECT cursor FROM usage_cursors WHERE source = ?");
 				const saveCursor = db.prepare("INSERT OR REPLACE INTO usage_cursors VALUES (?, ?)");
 				const saveEvent = db.prepare(upsertEvent);
@@ -294,6 +324,30 @@ export const setUsageSync = async (paths: RuntimePaths, profile: SyncProfile, en
 	}
 };
 
+/** Counts requests finished before this client started counting them, once per ledger, from the local event log. */
+export const backfillFinishedRequests = async (paths: RuntimePaths, profile: SyncProfile, now: number): Promise<void> => {
+	const db = await openUsage(paths, profile, "write");
+	if (!db) return;
+	try {
+		if (syncPolicy(db)?.destination !== profile.apiBase || openRequests(db, now).backfilled) return;
+		const turns = await finishedTurns(lifecycleEventsFile(paths));
+		transaction(db, "BEGIN IMMEDIATE", () => {
+			const log = openRequests(db, now), enabled = enabledAt(db);
+			if (log.backfilled) return;
+			const from = Math.max(enabled ?? Infinity, now - 30 * UTC_DAY_MS);
+			const save = db.prepare("INSERT OR IGNORE INTO usage_requests VALUES (?, ?, ?, ?)");
+			for (const turn of turns) {
+				if (turn.profile !== profile.name || turn.startedAt < from || turn.finishedAt >= log.since) continue;
+				const id = usageKey("logged-turn", turn.harness, turn.turn);
+				save.run(id, id, turn.harness, turn.finishedAt);
+			}
+			db.exec("UPDATE usage_request_log SET backfilled = 1 WHERE id = 1");
+		});
+	} finally {
+		db.close();
+	}
+};
+
 export const prepareUsageSync = async (paths: RuntimePaths, profile: SyncProfile, now: number, force: boolean) => {
 	const db = await openUsage(paths, profile, "write");
 	if (!db) return undefined;
@@ -313,10 +367,16 @@ export const prepareUsageSync = async (paths: RuntimePaths, profile: SyncProfile
 				GROUP BY day, harness, model ORDER BY day, harness, model
 				LIMIT 1801
 			`).all(since, now) as UsageSnapshot["rows"];
-			const digest = usageKey(JSON.stringify(rows));
-			if (!force && (policy.lastDigest === digest || (!policy.lastDigest && rows.length === 0))) return undefined;
+			openRequests(db, now);
+			const requests = db.prepare(`
+				SELECT strftime('%Y-%m-%d', finished_at / 1000, 'unixepoch') AS day, harness, COUNT(*) AS finished
+				FROM usage_requests WHERE finished_at >= ? AND finished_at <= ?
+				GROUP BY day, harness ORDER BY day, harness
+			`).all(since, now) as NonNullable<UsageSnapshot["requests"]>;
+			const digest = usageKey(JSON.stringify([rows, requests]));
+			if (!force && (policy.lastDigest === digest || (!policy.lastDigest && rows.length === 0 && requests.length === 0))) return undefined;
 			const revision = policy.revision + 1;
-			const snapshot: UsageSnapshot = { deviceId: policy.deviceId, consentRevision: policy.consentRevision, revision, rows };
+			const snapshot: UsageSnapshot = { deviceId: policy.deviceId, consentRevision: policy.consentRevision, revision, rows, requests };
 			if (rows.length > 1800 || Buffer.byteLength(JSON.stringify(snapshot)) > 512 * 1024) {
 				throw new Error("The usage report exceeds the hosted snapshot limit.");
 			}
