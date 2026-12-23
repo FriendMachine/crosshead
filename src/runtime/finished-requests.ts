@@ -10,7 +10,7 @@ export const isPersonRequest = (prompt: string | null | undefined): boolean => {
 	return Boolean(prompt?.trim()) && typed.length <= 1_500 && !AUTOMATIC.test(typed);
 };
 
-export type FinishedTurn = { profile: string; harness: UsageHost; session: string; startedAt: number; finishedAt: number };
+export type FinishedTurn = { profile: string; harness: UsageHost; turn: string; startedAt: number; finishedAt: number };
 
 /** Finished requests recorded in the local event log, for days before the ledger counted them. Prompt text is read but never kept. */
 const readFinishedTurns = async (file: string): Promise<FinishedTurn[]> => {
@@ -19,18 +19,19 @@ const readFinishedTurns = async (file: string): Promise<FinishedTurn[]> => {
 	try {
 		for await (const line of createInterface({ input, crlfDelay: Infinity })) {
 			if (!line.includes('"turn.started"') && !line.includes('"turn.completed"')) continue;
-			let event: { type?: unknown; runtime?: unknown; profileName?: unknown; sessionId?: unknown; occurredAt?: unknown; payload?: { goal?: unknown } | null };
+			let event: { type?: unknown; runtime?: unknown; profileName?: unknown; turnId?: unknown; occurredAt?: unknown; payload?: { goal?: unknown } | null };
 			try { event = JSON.parse(line); } catch { continue; }
-			const { type, runtime, profileName, sessionId } = event;
+			const { type, runtime, profileName, turnId } = event;
 			const at = typeof event.occurredAt === "string" ? Date.parse(event.occurredAt) : NaN;
-			if ((runtime !== "claude-code" && runtime !== "codex") || typeof profileName !== "string" || typeof sessionId !== "string" || !Number.isFinite(at)) continue;
-			const key = JSON.stringify([profileName, runtime, sessionId]);
+			if ((runtime !== "claude-code" && runtime !== "codex") || typeof profileName !== "string" || typeof turnId !== "string" || !turnId || !Number.isFinite(at)) continue;
+			// The log redacts session ids, so only the turn id tells parallel sessions apart.
+			const key = JSON.stringify([profileName, runtime, turnId]);
 			if (type === "turn.started") {
 				const goal = event.payload?.goal;
 				if (typeof goal === "string" && isPersonRequest(goal)) open.set(key, at);
 			} else if (type === "turn.completed") {
 				const startedAt = open.get(key);
-				if (startedAt !== undefined) finished.push({ profile: profileName, harness: runtime, session: sessionId, startedAt, finishedAt: at });
+				if (startedAt !== undefined) finished.push({ profile: profileName, harness: runtime, turn: turnId, startedAt, finishedAt: at });
 				open.delete(key);
 			}
 		}

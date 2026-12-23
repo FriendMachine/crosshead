@@ -338,8 +338,8 @@ export const backfillFinishedRequests = async (paths: RuntimePaths, profile: Syn
 			const save = db.prepare("INSERT OR IGNORE INTO usage_requests VALUES (?, ?, ?, ?)");
 			for (const turn of turns) {
 				if (turn.profile !== profile.name || turn.startedAt < from || turn.finishedAt >= log.since) continue;
-				const session = usageKey(turn.harness, turn.session);
-				save.run(usageKey(session, turn.startedAt), session, turn.harness, turn.finishedAt);
+				const id = usageKey("logged-turn", turn.harness, turn.turn);
+				save.run(id, id, turn.harness, turn.finishedAt);
 			}
 			db.exec("UPDATE usage_request_log SET backfilled = 1 WHERE id = 1");
 		});

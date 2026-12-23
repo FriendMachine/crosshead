@@ -50,21 +50,24 @@ describe("finished requests", () => {
 	it("fills in earlier days once, without double counting or reaching past when counting was turned on", async () => {
 		const start = Date.parse("2026-02-02T10:00:00Z"), minute = 60_000;
 		const { paths, profile, hook, counts } = await setup(start);
-		const event = (type: string, at: number, goal: string | null, extra = {}) => JSON.stringify({ type, runtime: "claude-code", profileName: "default", sessionId: "old", occurredAt: new Date(at).toISOString(), payload: { goal }, ...extra });
+		const event = (type: string, at: number, goal: string | null, extra = {}) => JSON.stringify({ type, runtime: "claude-code", profileName: "default", sessionId: "[redacted]", turnId: "t1", occurredAt: new Date(at).toISOString(), payload: { goal }, ...extra });
 		mkdirSync(path.dirname(lifecycleEventsFile(paths)), { recursive: true });
 		writeFileSync(lifecycleEventsFile(paths), [
 			event("turn.started", start - 2 * minute, "before counting"), event("turn.completed", start - minute, null),
 			event("turn.started", start + minute, "first"), event("turn.completed", start + 2 * minute, null),
-			event("turn.started", start + 3 * minute, "<task-notification>"), event("turn.completed", start + 4 * minute, null),
+			event("turn.started", start + 3 * minute, "<task-notification>", { turnId: "auto" }), event("turn.completed", start + 4 * minute, null, { turnId: "auto" }),
+			// Two sessions at once, one steered mid-turn, and one that was interrupted.
+			event("turn.started", start + 10 * minute, "second", { turnId: "t2" }), event("turn.started", start + 11 * minute, "third", { turnId: "t3" }), event("turn.started", start + 12 * minute, "interrupted", { turnId: "t4" }),
+			event("turn.started", start + 13 * minute, "and also", { turnId: "t2" }), event("turn.completed", start + 14 * minute, null, { turnId: "t2" }), event("turn.completed", start + 15 * minute, null, { turnId: "t3" }),
 			event("turn.started", start + 5 * minute, "someone else's", { profileName: "other" }), event("turn.completed", start + 6 * minute, null, { profileName: "other" }),
-			'{"type":"turn.started", broken', event("turn.started", start + 60 * minute, "live"), event("turn.completed", start + 61 * minute, null),
+			'{"type":"turn.started", broken', event("turn.started", start + 60 * minute, "live", { turnId: "live" }), event("turn.completed", start + 61 * minute, null, { turnId: "live" }),
 		].join("\n"));
 		vi.setSystemTime(start + 59 * minute);
 		await hook("start", "live"); await hook("stop");
 		vi.setSystemTime(start + 90 * minute);
 		await backfillFinishedRequests(paths, profile, Date.now());
 		await backfillFinishedRequests(paths, profile, Date.now());
-		expect(await counts()).toEqual([{ day: "2026-02-02", harness: "claude-code", finished: 2 }]);
+		expect(await counts()).toEqual([{ day: "2026-02-02", harness: "claude-code", finished: 4 }]);
 		expect(await finishedTurns(path.join(paths.home, "missing.jsonl"))).toEqual([]);
 	});
 
@@ -76,5 +79,8 @@ describe("finished requests", () => {
 		const put = vi.spyOn(HostedOnlyBotsClient.prototype, "putTokenUsage").mockRejectedValueOnce(new HostedOnlyBotsRequestError({ status: 400, code: "bad_request", message: "old" })).mockResolvedValue({ stored: true });
 		expect(await syncTokenUsage(paths, profile, true)).toBe(true);
 		expect(put.mock.calls.map(([snapshot]) => "requests" in snapshot)).toEqual([true, false]);
+		expect(await syncTokenUsage(paths, profile)).toBe(true);
+		expect("requests" in put.mock.calls.at(-1)![0]).toBe(true);
+		expect(await syncTokenUsage(paths, profile)).toBe(false);
 	});
 });

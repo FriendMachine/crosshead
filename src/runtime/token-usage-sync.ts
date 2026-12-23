@@ -24,6 +24,7 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 		const client = new HostedOnlyBotsClient({
 			apiBase: profile.apiBase, npub: profile.npub, nsec: secret.nsec, session: bound(secret.session) ? secret.session : null,
 		});
+		let sentCounts = true;
 		const upload = async () => {
 			const session = await client.ensureSession(signal);
 			if (!await usageSyncIsCurrent(paths, profile, snapshot) || signal?.aborted) return;
@@ -39,6 +40,7 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 			} catch (error) {
 				// A server that predates request counts rejects the whole snapshot, so send it the token totals alone.
 				if (!(error instanceof HostedOnlyBotsRequestError) || error.status !== 400) throw error;
+				sentCounts = false;
 				const { requests: _requests, ...tokens } = snapshot;
 				return client.putTokenUsage(tokens, signal);
 			}
@@ -58,7 +60,7 @@ export const syncTokenUsage = async (paths: RuntimePaths, profile: RuntimeProfil
 				status: 409, code: "usage_revision_stale", message: "The server already has a newer usage snapshot.",
 			});
 		}
-		await confirmUsageSync(paths, profile, snapshot, { digest });
+		await confirmUsageSync(paths, profile, snapshot, { digest: sentCounts ? digest : "" }); // Offer the counts again next time.
 		return true;
 	} catch (error) {
 		if (signal?.aborted) return false;
