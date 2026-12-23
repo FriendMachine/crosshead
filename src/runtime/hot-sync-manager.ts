@@ -1,7 +1,7 @@
 import { SAFE_GIT_ARGS } from "./safe-git";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { HotSyncReplica, hotSyncTenantDirectory, writeHotSyncState } from "./hot-sync-replica";
@@ -59,10 +59,19 @@ export function canonicalGitRemote(value: string): string | null {
 		return null;
 	}
 }
+const isHomeFolder = (folder: string): boolean => {
+	// Ignores case and follows links, since the same home folder can be written several ways.
+	const spellings = (value: string) => {
+		const plain = path.resolve(value);
+		try { return [plain.toLowerCase(), realpathSync(plain).toLowerCase()]; } catch { return [plain.toLowerCase()]; }
+	};
+	const home = spellings(homedir());
+	return spellings(folder).some(spelling => home.includes(spelling));
+};
 /** A short name for a project: its link label, or its folder name. Never a path, and never the home folder's name (usually a username). */
 export function projectDisplayName(raw: string, label?: string): string | null {
 	const root = raw.replace(/^repo:/, "");
-	const name = label ?? (path.isAbsolute(root) && path.resolve(root) !== homedir() ? path.basename(root) : "");
+	const name = label ?? (path.isAbsolute(root) && !isHomeFolder(root) ? path.basename(path.resolve(root)) : "");
 	const clean = name.replace(/\p{C}/gu, " ").replace(/\s+/g, " ").trim();
 	return clean && clean.length <= 80 && !/[\\/]/.test(clean) ? clean : null;
 }
@@ -83,6 +92,7 @@ export class HotSyncManager {
 	private nextDiscovery = 0;
 	private nextLegacyCheck = 0;
 	private nextNames = 0;
+	private sendingNames = false;
 	private workspaceGeneration = 0;
 	private active = new Set<string>();
 	constructor(private readonly config: HotSyncConfig, client?: HostedOnlyBotsClient) {
@@ -322,11 +332,11 @@ export class HotSyncManager {
 				try { await replica.sync(); } catch(error) { syncError ??= error; }
 			}
 			if(syncError)throw syncError;
-			await this.sendProjectNames();
 			this.failures = 0;
 			this.metadata.error = null;
 			this.persist();
 			this.nextSync = Date.now() + ([...this.replicas.values()].some(r => r.inspect().dirty) ? 1500 : 15000) + Math.random() * 500;
+			void this.sendProjectNames();
 		}
 		catch (error) {
 			this.failures++;
@@ -341,7 +351,7 @@ export class HotSyncManager {
 	}
 	/** Synced project ids are keyed digests the server can't read, so the console needs names. Only projects with synced steps are named. */
 	private projectNames(): Array<{ workspace_id: string; name: string }> {
-		const synced = new Set([...this.replicas.values()].flatMap(r => r.inspect().local.document.checkpoints.map(c => c.workspaceId)));
+		const synced = new Set([...this.replicas.values()].flatMap(r => r.inspect().base.document.checkpoints.map(c => c.workspaceId)));
 		// Several checkouts can share one id; prefer a link label, then a main checkout over a worktree, then the shortest path.
 		const rank = (raw: string) => (this.metadata.linked[raw] ? 0 : /[\\/]\.?worktrees[\\/]/.test(raw) ? 2 : 1) * 10_000 + raw.length;
 		const names = new Map<string, string>();
@@ -351,16 +361,23 @@ export class HotSyncManager {
 		}
 		return [...names].map(([workspace_id, name]) => ({ workspace_id, name })).sort((a, b) => a.workspace_id.localeCompare(b.workspace_id));
 	}
-	/** Best effort: names are cosmetic, so a failure (or a server without the route) never affects memory sync. */
+	/** Best effort and never awaited by sync: names are cosmetic, so a slow or failed request (or a server without the route) can't affect memory. */
 	private async sendProjectNames(): Promise<void> {
-		if (process.env.CROSSHEAD_SHARE_PROJECT_NAMES === "false" || this.stopped || Date.now() < this.nextNames) return;
-		this.nextNames = Date.now() + 300_000;
+		if (this.sendingNames || process.env.CROSSHEAD_SHARE_PROJECT_NAMES === "false" || this.stopped || Date.now() < this.nextNames) return;
+		this.nextNames = Date.now() + 30_000;
+		this.sendingNames = true;
 		try {
 			const names = this.projectNames(), digest = this.digest(JSON.stringify(names));
 			if (!names.length || digest === this.metadata.sentNames) return;
-			for (let i = 0; i < names.length; i += 200) await this.client.suggestProjectNames(names.slice(i, i + 200));
+			this.nextNames = Date.now() + 300_000;
+			for (let i = 0; i < names.length; i += 200) {
+				await this.client.suggestProjectNames(names.slice(i, i + 200));
+				if (this.stopped) return;
+			}
 			this.metadata.sentNames = digest;
+			this.persist();
 		} catch { this.nextNames = Date.now() + 3_600_000; }
+		finally { this.sendingNames = false; }
 	}
 	private async migrateLegacy(): Promise<void> {
 		if (this.stopped)
