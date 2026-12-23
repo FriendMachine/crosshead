@@ -463,6 +463,7 @@ export const runOnlyBotsClaudeCodeHookCli = async (
       paths, profileName, host: "claude-code", hostHome: resolveClaudeCodeHome(hostHome), workspace: workspaceId,
       session: pickString(payload, ["session_id", "sessionId", "session.id", "conversation_id", "conversationId"]),
       file: pickString(payload, ["transcript_path", "transcriptPath", "conversation_path", "conversationPath"]),
+      prompt: pickString(payload, ["prompt", "goal", "user_prompt", "userPrompt"]),
     });
   }
   if (memoryOff) return;

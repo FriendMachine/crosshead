@@ -250,7 +250,7 @@ it("counts both hosts through installed hooks and sends only aggregate rows afte
 			expect({
 				...first.body, deviceId: fixture.deviceId,
 				rows: first.body.rows.map(row => ({ ...row, day: fixture.rows[0]!.day })),
-			}).toEqual(fixture);
+			}).toEqual({ ...fixture, requests: [] });
 			expect(await prepareUsageSync(paths, hosted, Date.now(), false)).toBeUndefined();
 			expect(await prepareUsageSync(paths, { ...hosted, apiBase: "https://another.example" }, Date.now(), true)).toBeUndefined();
 			const pending = await prepareUsageSync(paths, hosted, Date.now() + 30 * day, false);

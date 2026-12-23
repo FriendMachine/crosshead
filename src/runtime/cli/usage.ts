@@ -11,7 +11,7 @@ import { canSyncTokenUsage, syncTokenUsage } from "../token-usage-sync";
 const usageHelp = "crosshead usage [on|off] [--profile <name>] [--home <path>] [--json]\n" +
 	"crosshead usage --all-profiles [--home <path>] [--json]\n" +
 	"crosshead usage sync <on|off|status|now> [--profile <name> | --all-profiles] [--home <path>] [--json]\n" +
-	"Sync on shares up to 30 days of recorded usage totals with the linked console account.";
+	"Sync on shares up to 30 days of token totals and finished-request counts with the linked console account.";
 
 const formatTotals = (totals: UsageTotals): string =>
 	`${totals.totalTokens.toLocaleString("en-US")} tokens (${totals.inputTokens.toLocaleString("en-US")} input, ${totals.outputTokens.toLocaleString("en-US")} output)`;
@@ -81,7 +81,7 @@ export const usageFromCli = async (argv: string[]): Promise<string> => {
 			return result.profile + " · console usage sync " + status + last + error;
 		});
 		if (syncAction === "on" && results.some(result => result.enabled)) {
-			lines.push("Sync shares up to 30 days of daily totals. Open Usage in the linked console account.");
+			lines.push("Sync shares up to 30 days of daily token totals and counts of finished requests, never their text. Open Usage in the linked console account.");
 			lines.push("Use crosshead usage sync now with the same profile selection to upload immediately.");
 		}
 		return lines.join("\n");
