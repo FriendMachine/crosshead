@@ -5,7 +5,7 @@ import path from "node:path";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { readArchiveRecallSnapshot } from "../../src/runtime/archive-recall";
+import { ARCHIVE_RECALL_BUDGET, readArchiveRecallSnapshot } from "../../src/runtime/archive-recall";
 import { contextFromCli } from "../../src/runtime/cli/context";
 import { OnlyBotsLocalRuntimeDaemon, setupRuntimeProfile } from "../../src/runtime/local-runtime";
 import { HostRuntimeAdapterBase, type HostAdapterIdentity } from "../../src/runtime/host-adapter-base";
@@ -310,7 +310,12 @@ describe("verified recall through native prompt preparation", () => {
 				goal, summary: hot, occurredAt: "2026-10-31T12:00:00.000Z",
 			}] }),
 		}] };
-		const handle = (event: Parameters<typeof daemon.submitLifecycleEvent>[0]) => daemon.submitLifecycleEvent(event);
+		const handle = (event: Parameters<typeof daemon.submitLifecycleEvent>[0]) => {
+			if (event.type === "turn.started") {
+				expect((event.payload as { budget?: unknown } | undefined)?.budget).toEqual(ARCHIVE_RECALL_BUDGET);
+			}
+			return daemon.submitLifecycleEvent(event);
+		};
 		const localClient = {
 			emitEvent: handle,
 			readHotMemory: async () => hotSnapshot,

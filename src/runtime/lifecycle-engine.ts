@@ -1877,7 +1877,6 @@ export class RuntimeLifecycleManager {
 							);
 						} else {
 							const client = this.buildClient(profile, secret);
-						if(hotSyncEnabled() && !localOnlyProfile) packRequest.hotMemorySnapshot=getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName}).read();
 						await attachHotMemorySnapshot(client, packRequest, warnings);
 						try {
 							const hostedPack = await client.prepareContextPack(packRequest, `context_pack_v1-${createHash("sha256").update(event.eventId).digest("hex").slice(0, 48)}`);

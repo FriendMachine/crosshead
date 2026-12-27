@@ -15,6 +15,7 @@ import { hotCheckpointUseKey, recordHotUse } from "./hot-use";
 import { evidenceFromToolCall, readTaskEvidence, taskEvidenceCaptureEnabled, withWorkspaceState, type TaskEvidence } from "./task-evidence";
 import type { LocalRuntimeClient } from "./local-client";
 import type { RuntimeLifecycleEventResponse } from "./lifecycle-engine";
+import { ARCHIVE_RECALL_BUDGET } from "./archive-recall";
 import {
   appendVerifiedArchiveContext,
   buildRuntimeStartupFreshness,
@@ -432,10 +433,7 @@ export abstract class HostRuntimeAdapterBase {
           includeLayeredContext: false,
         },
 				includeResumeBrief: false,
-				budget: {
-					maxFragments: 3,
-					maxTokens: 1200,
-				},
+				budget: { ...ARCHIVE_RECALL_BUDGET },
 				hotMemorySnapshot: preTurnHotMemory ?? emptyHotMemorySnapshot(),
       },
       metadata: {
