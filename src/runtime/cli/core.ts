@@ -2,6 +2,8 @@ import { OnlyBotsLocalRuntimeDaemon, RuntimeAdapterName, RuntimeChannel, Runtime
 import path from "path";
 import { RUNTIME_ADAPTER_NAMES, ensureRuntimeHomeLayout, loadAdapterRecord, loadRuntimeConfig, resolveRuntimeHome } from "../runtime-persistence";
 import { billingFromCli } from "./billing";
+import { normalizeApiBase } from "../hosted-client";
+import { isLocalOnlyRuntimeProfile } from "../local-hot-memory";
 import { assertNoLiveRuntimeHosts, maintainRuntimeBeforeLaunch, maintainRuntimeWhenIdle, runtimeUpdatePolicy, withRuntimeUpdateLock } from "../runtime-auto-update";
 import { DEFAULT_CHECKOUT_CREDIT_UNITS } from "../billing-remediation";
 import { inspectHostHookRegistrations } from "../host-hook-doctor";
@@ -172,6 +174,29 @@ export const setupProfileFromCli = async (argv: string[]): Promise<string> => {
 	return [`Configured runtime profile ${profile.name} for ${profile.npub}`, ...registrationDeferredLines(profile)].join("\n");
 };
 
+const serviceOf = (apiBase: string): string => {
+	if (isLocalOnlyRuntimeProfile({ apiBase })) return "local-only";
+	try {
+		return normalizeApiBase(apiBase).serviceBaseUrl.replace("://www.", "://");
+	} catch {
+		return apiBase;
+	}
+};
+
+/**
+ * Setup keeps an existing profile's service address. Refuse an explicit --api-base that names another
+ * one: otherwise "local only" setup reports success while the profile goes on syncing.
+ */
+export const assertProfileService = (profile: { name: string; apiBase: string }, requested: string | undefined): void => {
+	if (requested === undefined || serviceOf(profile.apiBase) === serviceOf(requested)) return;
+	const current = isLocalOnlyRuntimeProfile(profile) ? "is local only" : `syncs with ${profile.apiBase}`;
+	const wanted = isLocalOnlyRuntimeProfile({ apiBase: requested }) ? "local-only memory" : requested;
+	throw new Error(
+		`Profile ${profile.name} already exists and ${current}, so setup cannot use it for ${wanted}. Nothing was changed. ` +
+		"Pass --profile with a new name to create a separate profile, or leave out --api-base to keep using this one as it is."
+	);
+};
+
 export const registrationDeferredLines = (profile: { apiBase: string; registrationDeferred?: boolean; registrationDeferredReason?: string }): string[] =>
 	profile.registrationDeferred
 		? [`registration: deferred; ${profile.apiBase} could not be reached${profile.registrationDeferredReason ? ` (${profile.registrationDeferredReason})` : ""}. Local capture and recall work now, and the profile signs in on its first successful request; crosshead doctor shows whether it has.`]
@@ -313,7 +338,17 @@ export const stopFromCli = async (argv: string[]): Promise<string> => {
 };
 
 export const uninstallFromCli = async (argv: string[]): Promise<string> => {
-	const { flags } = parseArgs(argv);
+	const { positionals, flags } = parseArgs(argv);
+	// This deletes local memory and private keys, so an argument it does not understand stops it.
+	const unknown = [...positionals, ...Object.keys(flags).filter((name) => name !== "home" && name !== "json").map((name) => `--${name}`),
+		// The parser reads `--json codex` as a value for --json; it is a host name in the wrong place.
+		...(typeof flags.json === "string" && flags.json !== "true" ? [flags.json] : [])];
+	if (unknown.length > 0) {
+		throw new Error(`Nothing was removed: crosshead uninstall does not accept ${unknown.join(", ")}. Run crosshead uninstall --help`);
+	}
+	if (flags.home !== undefined && (typeof flags.home !== "string" || !flags.home.trim())) {
+		throw new Error("Nothing was removed: --home needs a path");
+	}
 	await uninstallRuntimeCore(typeof flags.home === "string" ? flags.home : undefined);
 	return "Uninstalled Crosshead runtime core";
 };

@@ -12,7 +12,7 @@ import {
 import { isRuntimeProfileName, resolveCrossheadProfile } from "../runtime-env";
 import { uninstallCodexFromCli } from "../codex-adapter";
 import { uninstallClaudeCodeFromCli } from "../claude-code-adapter";
-import { installCoreFromCli, keygenFromCli, registrationDeferredLines } from "./core";
+import { assertProfileService, installCoreFromCli, keygenFromCli, registrationDeferredLines } from "./core";
 import { ensureQuickstartDaemon, type QuickstartCliPaths } from "./quickstart";
 
 type Flags = Record<string, string | boolean>;
@@ -269,6 +269,7 @@ export const scopedQuickstartFromCli = async (flags: Flags, scripts: QuickstartC
     if (!["off", "manual", "assist", "auto"].includes(mode)) throw new Error("Choose --memory-mode off, manual, assist, or auto");
     for (const name of names) {
       const profile = loadProfile(paths, name);
+      if (profile) assertProfileService(profile, str(flags, "api-base") ?? str(flags, "apiBase"));
       if (profile && explicitMode && profile.memoryMode !== explicitMode) {
 	throw new Error(`Profile ${name} uses ${profile.memoryMode}. To change it, run crosshead memory mode ${explicitMode} --profile ${shellQuote(name)}.`);
       }

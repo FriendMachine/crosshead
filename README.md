@@ -140,6 +140,10 @@ Crosshead, rerun `crosshead install omp` in each OMP project to refresh its
 extension, then restart OMP. Releases before 0.7.4 did not deliver recalled
 context to interactive OMP sessions.
 
+Setup keeps an existing profile's service address. If `--api-base` names a different
+service, or local only for a synced profile, setup stops without changing anything.
+Choose a new `--profile` name, or leave out `--api-base`.
+
 An autonomous agent without a coding host uses `--adapter none` and the plain
 CLI: `crosshead remember "<fact>"`, `crosshead memory hot` and
 `crosshead memory search "<query>"`.
@@ -350,7 +354,9 @@ manual scope. It keeps memory files and host settings intact. Review the new
 setup before enabling automatic hooks again. `doctor` also reports missing
 project directories without dropping the remaining runtime diagnostics.
 
-`crosshead uninstall` removes the runtime. Uninstall the plugin
+`crosshead uninstall` removes the runtime and permanently deletes its home: local
+memory, profiles and their private keys. Deleting synced memory needs that key, so
+ask for the deletion first. `crosshead uninstall --help` only prints help. Uninstall the plugin
 (`claude plugin uninstall crosshead@crosshead`, `codex plugin remove
 crosshead@crosshead`) to remove its hooks; `crosshead uninstall claude-code`
 and `crosshead uninstall codex` remove installer-written hooks and adapter files.
