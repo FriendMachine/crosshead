@@ -3,7 +3,7 @@ import os from "os";
 import path from "path";
 import { describe, expect, it, vi } from "vitest";
 import { assertNoLiveRuntimeHosts, maintainRuntimeBeforeLaunch, maintainRuntimeWhenIdle, runtimeUpdatePolicy, nativeHostProcessesRunning } from "../../src/runtime/runtime-auto-update";
-import { AUTO_UPDATE_IDLE_MS, AUTO_UPDATE_TURN_MAX_MS, hostHooksRunning, hostTurnInProgress, idleUpdateCheckDue, lastHostActivityMs, recordHostActivity, startIdleUpdateTimer } from "../../src/runtime/runtime-idle-update";
+import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, AUTO_UPDATE_QUIET_MS, automaticUpdateDue, hostHooksRunning, lastHostActivityMs, recordHostActivity, releaseSwitchInProgress, startIdleUpdateTimer } from "../../src/runtime/runtime-idle-update";
 import { rollbackFromCli, updateFromCli } from "../../src/runtime/cli/core";
 import { fetchRuntimeReleaseArtifact, inspectInstalledRuntimeRelease, isAllowedRuntimeReleaseUrl, parseWrapperScriptTarget, resolveReleaseUpdateBaseUrl, updateManagedRuntimeRelease, runRuntimeInstallCommand } from "../../src/runtime/local-runtime";
 import { shellQuote } from "../../src/runtime/adapter-utils";
@@ -21,8 +21,9 @@ const setup = () => {
 	writeFileSync(path.join(p.bin, "onlybotsd"), `#!/bin/sh\nnode '${path.join(releaseRuntime, "daemon.js")}' "$@"\n`);
 	const deps = {
 		inspect: vi.fn(async () => ({ installed: "old", available: "new" })),
-		update: vi.fn(async () => ({ releaseId: "new" }) as any),
+		update: vi.fn(async (_home?: string, _options?: any) => ({ releaseId: "new" }) as any),
 		verify: vi.fn(async () => {}),
+		stage: vi.fn(async (_home?: string, _options?: any) => {}),
 		alive: (pid: number) => pid === 2001,
 		hooksRunning: vi.fn(() => true),
 		now: () => Date.now(),
@@ -46,6 +47,8 @@ const autoSetup = () => {
 	fixture.deps.hooksRunning.mockReturnValue(false);
 	return fixture;
 };
+
+const updateState = (p: { state: string }) => JSON.parse(readFileSync(path.join(p.state, "release-update.json"), "utf8"));
 
 describe("published runtime automatic updates", () => {
 	it("detects the single-quoted wrapper emitted by the real installer", () => {
@@ -189,18 +192,21 @@ describe("published runtime automatic updates", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(4);
 		fetchMock.mockRestore();
 	});
-	it("installs a signed newer release on an idle launch and throttles subsequent checks", async () => {
+	it("downloads and installs a signed newer release at a quiet launch and throttles subsequent checks", async () => {
 		const { home, deps } = autoSetup();
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
 		expect(deps.inspect).toHaveBeenCalledTimes(1);
 		expect(deps.verify).toHaveBeenCalledExactlyOnceWith("0.5.0-alpha.14", newDigest);
-		expect(deps.update).toHaveBeenCalledExactlyOnceWith(home, expect.objectContaining({
-			trustedSha256: newDigest, timeoutMs: 45_000, expectedReleaseId: newRelease, beforeApply: expect.any(Function),
-		}));
+		expect(deps.stage).toHaveBeenCalledExactlyOnceWith(home, { trustedSha256: newDigest, timeoutMs: 45_000, expectedReleaseId: newRelease });
+		expect(deps.verify.mock.invocationCallOrder[0]).toBeLessThan(deps.stage.mock.invocationCallOrder[0]!);
+		expect(deps.update).toHaveBeenCalledExactlyOnceWith(home, {
+			expectedReleaseId: newRelease, beforeApply: expect.any(Function), beforeRestart: expect.any(Function),
+		});
 		deps.hooksRunning.mockReturnValue(true);
-		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow("A host became active");
+		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow();
 	});
+
 	it("blocks release, catalog and rollback changes while a managed host is live", async () => {
 		const { home, p } = autoSetup();
 		const leases = path.join(p.state, "host-processes");
@@ -236,46 +242,125 @@ describe("published runtime automatic updates", () => {
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
 		expect(deps.update).toHaveBeenCalledOnce();
 	});
-	it.each(["codex", "claude-code"])("defers while %s hook state changed in the last ten minutes, even from a release without the activity marker", async host => {
+	it.each(["codex", "claude-code"])("waits for a quiet minute after %s hook state changed, even from a release without the activity marker", async host => {
 		const { home, p, deps } = autoSetup();
-		writeJsonFile(path.join(p.state, `${host}-hook.json`), { activeTurns: { active: { turnId: "t" } } });
+		writeJsonFile(path.join(p.state, `${host}-hook.json`), { activeTurns: {} });
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
-		expect(deps.inspect).not.toHaveBeenCalled();
-		deps.now = () => Date.now() + AUTO_UPDATE_IDLE_MS + 1000;
+		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.update).not.toHaveBeenCalled();
+		deps.now = () => Date.now() + AUTO_UPDATE_QUIET_MS + 1000;
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
 	});
+
 	it("updates while another host is open but idle, keeping its lease and removing dead ones", async () => {
 		const { home, p, deps } = autoSetup();
 		const leases = path.join(p.state, "host-processes"); mkdirSync(leases);
 		writeJsonFile(path.join(leases, "2001.json"), { pid: 2001 });
 		writeJsonFile(path.join(leases, "2002.json"), { pid: 2002 });
-		recordHostActivity(p, Date.now() - AUTO_UPDATE_IDLE_MS - 1000);
+		recordHostActivity(p, Date.now() - AUTO_UPDATE_QUIET_MS - 1000);
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
 		expect(existsSync(path.join(leases, "2001.json"))).toBe(true);
 		expect(existsSync(path.join(leases, "2002.json"))).toBe(false);
 	});
-	it("waits until ten minutes after the last hook activity", async () => {
+	it("downloads while hosts are busy, then switches after one quiet minute without checking again", async () => {
 		const { home, p, deps } = autoSetup();
 		const base = Date.now();
 		recordHostActivity(p, base);
-		deps.now = () => base + AUTO_UPDATE_IDLE_MS - 1;
+		deps.hooksRunning.mockReturnValue(true);
+		deps.now = () => base;
+		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
+		expect(updateState(p)).toMatchObject({ status: "staged", installed: oldRelease, available: newRelease });
+		deps.hooksRunning.mockReturnValue(false);
+		deps.now = () => base + AUTO_UPDATE_QUIET_MS - 1;
+		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
+		expect(deps.update).not.toHaveBeenCalled();
+		deps.now = () => base + AUTO_UPDATE_QUIET_MS;
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
+		expect(deps.inspect).toHaveBeenCalledOnce();
+		expect(deps.stage).toHaveBeenCalledOnce();
+	});
+
+	it("keeps the downloaded release when a hook runs into the switch, and retries without another download", async () => {
+		const { home, p, deps } = autoSetup();
+		deps.update.mockImplementationOnce(async (_home, options) => { recordHostActivity(p); options.beforeApply(); });
+		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("called off");
+		expect(updateState(p)).toMatchObject({ status: "staged", available: newRelease });
+		deps.now = () => Date.now() + AUTO_UPDATE_QUIET_MS + 1000;
+		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
+		expect(deps.stage).toHaveBeenCalledOnce();
+	});
+	it("lets running hooks finish before the daemon restarts, and holds new ones only during the restart", async () => {
+		const { home, p, deps } = autoSetup();
+		const marker = path.join(p.state, "release-switch.json");
+		deps.update.mockImplementation(async (_home, options) => {
+			deps.hooksRunning.mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+			const before = deps.hooksRunning.mock.calls.length;
+			await options.beforeRestart();
+			expect(deps.hooksRunning.mock.calls.length - before).toBe(3);
+			expect(existsSync(marker)).toBe(true);
+			return { releaseId: newRelease } as any;
+		});
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
+		expect(existsSync(marker)).toBe(false);
+	});
+	it("never lets a dead, overdue or unreadable switch hold hooks back", () => {
+		const { p } = autoSetup();
+		const marker = path.join(p.state, "release-switch.json");
+		const now = Date.now();
+		expect(releaseSwitchInProgress(p, now)).toBe(false);
+		writeJsonFile(marker, { pid: process.ppid, at: now });
+		expect(releaseSwitchInProgress(p, now)).toBe(true);
+		expect(releaseSwitchInProgress(p, now + 61_000)).toBe(false);
+		writeJsonFile(marker, { pid: 2 ** 30, at: now });
+		expect(releaseSwitchInProgress(p, now)).toBe(false);
+		writeFileSync(marker, "{");
+		expect(releaseSwitchInProgress(p, now)).toBe(false);
+	});
+	it("keeps a verified download while offline, and drops it when the release is withdrawn", async () => {
+		const { home, p, deps } = autoSetup();
+		const base = Date.now();
+		deps.hooksRunning.mockReturnValue(true);
+		await maintainRuntimeWhenIdle(home, deps);
+		deps.now = () => base + AUTO_UPDATE_CHECK_INTERVAL_MS + 1000;
+		deps.inspect.mockRejectedValueOnce(new Error("offline"));
+		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
+		expect(updateState(p)).toMatchObject({ status: "staged", available: newRelease });
+		deps.now = () => base + 2 * AUTO_UPDATE_CHECK_INTERVAL_MS + 2000;
+		deps.inspect.mockResolvedValue({ installed: oldRelease, available: oldRelease, sha256: "a".repeat(64) });
+		deps.hooksRunning.mockReturnValue(false);
+		await maintainRuntimeWhenIdle(home, deps);
+		expect(updateState(p).status).toBe("current");
+		expect(deps.update).not.toHaveBeenCalled();
+	});
+	it("downloads again only when a newer release replaces the one waiting", async () => {
+		const { home, p, deps } = autoSetup();
+		const base = Date.now();
+		deps.hooksRunning.mockReturnValue(true);
+		await maintainRuntimeWhenIdle(home, deps);
+		deps.now = () => base + AUTO_UPDATE_CHECK_INTERVAL_MS + 1000;
+		await maintainRuntimeWhenIdle(home, deps);
+		expect(deps.stage).toHaveBeenCalledOnce();
+		const newest = `0.5.0-alpha.15-${"c".repeat(12)}`;
+		deps.inspect.mockResolvedValue({ installed: oldRelease, available: newest, sha256: "c".repeat(64) });
+		deps.now = () => base + 2 * AUTO_UPDATE_CHECK_INTERVAL_MS + 2000;
+		await maintainRuntimeWhenIdle(home, deps);
+		expect(deps.stage).toHaveBeenCalledTimes(2);
+		expect(updateState(p).available).toBe(newest);
+	});
+	it("drops a waiting release once an operator installed it or a newer one", async () => {
+		const { home, p, deps } = autoSetup();
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: Date.now(), status: "staged", available: oldRelease, sha256: "a".repeat(64) });
+		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
+		expect(deps.update).not.toHaveBeenCalled();
+		expect(existsSync(path.join(p.state, "release-update.json"))).toBe(false);
+	});
+	it("does not make a launch wait for a download when a daemon can fetch it", async () => {
+		const { home, p, deps } = autoSetup();
+		writeJsonFile(path.join(p.state, "daemon.json"), { status: "running", port: 1, pid: process.pid, controlToken: "t" });
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
 		expect(deps.inspect).not.toHaveBeenCalled();
-		expect(existsSync(path.join(p.state, "release-update.json"))).toBe(false);
-		deps.now = () => base + AUTO_UPDATE_IDLE_MS;
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
 	});
-	it("records a deferral without throttling the retry when a turn starts during the check", async () => {
-		const { home, p, deps } = autoSetup();
-		deps.inspect.mockImplementation(async () => { recordHostActivity(p); return { installed: oldRelease, available: newRelease, sha256: newDigest }; });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred until hosts have been idle for 10 minutes");
-		const state = JSON.parse(readFileSync(path.join(p.state, "release-update.json"), "utf8"));
-		expect(state).toMatchObject({ status: "deferred", available: newRelease });
-		expect(state.checkedAtMs).toBeUndefined();
-		deps.now = () => Date.now() + AUTO_UPDATE_IDLE_MS + 1000;
-		deps.inspect.mockResolvedValue({ installed: oldRelease, available: newRelease, sha256: newDigest });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
-	});
+
 	it("runs the same idle install for the daemon's detached updater and logs the outcome", async () => {
 		const { home, p, deps } = autoSetup();
 		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
@@ -283,23 +368,27 @@ describe("published runtime automatic updates", () => {
 		expect(JSON.parse(readFileSync(path.join(p.state, "release-update.json"), "utf8"))).toMatchObject({ status: "updated", installed: newRelease, previous: oldRelease });
 		expect(readFileSync(path.join(p.logs, "crossheadd.log"), "utf8")).toContain("update.auto");
 	});
-	it("lets the daemon spawn one updater only when a check is due and hosts are idle", async () => {
+	it("lets the daemon spawn one updater for a due check, or for a switch once hosts are quiet", async () => {
 		const { home, p } = autoSetup();
 		const now = Date.now();
-		expect(idleUpdateCheckDue(p, now)).toBe(true);
+		const state = path.join(p.state, "release-update.json");
 		recordHostActivity(p, now);
-		expect(idleUpdateCheckDue(p, now + AUTO_UPDATE_IDLE_MS - 1)).toBe(false);
-		expect(idleUpdateCheckDue(p, now + AUTO_UPDATE_IDLE_MS)).toBe(true);
 		expect(lastHostActivityMs(p)).toBe(now);
-		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: now + AUTO_UPDATE_IDLE_MS, status: "current" });
-		expect(idleUpdateCheckDue(p, now + AUTO_UPDATE_IDLE_MS + 1)).toBe(false);
-		rmSync(path.join(p.state, "release-update.json"));
+		expect(automaticUpdateDue(p, now)).toBe("check"); // Busy hosts do not delay a download.
+		writeJsonFile(state, { checkedAtMs: now, status: "current" });
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_CHECK_INTERVAL_MS - 1)).toBeNull();
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_CHECK_INTERVAL_MS)).toBe("check");
+		writeJsonFile(state, { checkedAtMs: now, status: "failed" });
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_FAILED_RETRY_MS)).toBe("check");
+		writeJsonFile(state, { checkedAtMs: now, status: "staged" });
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_QUIET_MS - 1)).toBeNull();
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_QUIET_MS)).toBe("switch");
 		runtimeUpdatePolicy(home, "manual");
-		expect(idleUpdateCheckDue(p, now + AUTO_UPDATE_IDLE_MS)).toBe(false);
+		expect(automaticUpdateDue(p, now + AUTO_UPDATE_QUIET_MS)).toBeNull();
 		runtimeUpdatePolicy(home, "auto");
-		recordHostActivity(p, 1);
 		const launch = vi.fn(() => process.pid);
-		const timer = startIdleUpdateTimer(p, () => "/runtime/cli.js", 5, 60_000, launch);
+		const bounds = { check: 60_000, switch: 60_000 };
+		const timer = startIdleUpdateTimer(p, () => "/runtime/cli.js", 5, bounds, launch);
 		try {
 			await vi.waitFor(() => expect(launch).toHaveBeenCalledWith("/runtime/cli.js"));
 			await new Promise(resolve => setTimeout(resolve, 40));
@@ -307,75 +396,45 @@ describe("published runtime automatic updates", () => {
 		} finally { clearInterval(timer); }
 		// An updater that exits without recording a check is not restarted on every poll.
 		const dead = vi.fn(() => 2 ** 30);
-		const bounded = startIdleUpdateTimer(p, () => "/runtime/cli.js", 5, 60_000, dead);
+		const bounded = startIdleUpdateTimer(p, () => "/runtime/cli.js", 5, bounds, dead);
 		try {
 			await vi.waitFor(() => expect(dead).toHaveBeenCalled());
 			await new Promise(resolve => setTimeout(resolve, 40));
 			expect(dead).toHaveBeenCalledOnce();
 		} finally { clearInterval(bounded); }
 	});
-	it("treats a prompt without a Stop as a turn in progress until it ages out", async () => {
+
+	it("does not wait for unfinished turns, which other agents or a killed session always leave behind", async () => {
 		const { home, p, deps } = autoSetup();
-		const started = Date.now();
-		writeJsonFile(path.join(p.state, "claude-code-hook.json"), { activeTurns: { t: { turnId: "t", updatedAt: new Date(started).toISOString() } } });
-		// Quiet for well over ten minutes, but the turn never stopped.
-		deps.now = () => started + AUTO_UPDATE_TURN_MAX_MS - 1000;
-		expect(hostTurnInProgress(p, deps.now())).toBe(true);
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
-		expect(deps.inspect).not.toHaveBeenCalled();
-		expect(idleUpdateCheckDue(p, deps.now())).toBe(false);
-		// A cancelled turn never gets Stop; its marker must not block forever.
-		deps.now = () => started + AUTO_UPDATE_TURN_MAX_MS;
+		const file = path.join(p.state, "claude-code-hook.json");
+		writeJsonFile(file, { activeTurns: { t: { sessionId: "s", turnId: "t", updatedAt: new Date().toISOString() } } });
+		const before = readFileSync(file, "utf8");
+		deps.now = () => Date.now() + AUTO_UPDATE_QUIET_MS + 1000;
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
+		expect(readFileSync(file, "utf8")).toBe(before); // The turn still finishes on the new release.
 	});
-	it("sees turns saved under workspace bindings, counts only a session's newest marker, and ignores compaction markers", () => {
+
+	it("sees hook activity saved under workspace bindings, and defers when it cannot be read", () => {
 		const { p } = autoSetup();
-		const now = Date.now();
-		const iso = (ago: number) => new Date(now - ago).toISOString();
 		const scoped = path.join(p.state, "workspace-hooks", "binding-1");
 		mkdirSync(scoped, { recursive: true });
-		const state = path.join(scoped, `${"a".repeat(64)}.json`);
-		writeJsonFile(state, { activeTurns: { "s:t": { sessionId: "s", turnId: "t", updatedAt: iso(60_000) } } });
-		expect(hostTurnInProgress(p, now)).toBe(true);
-		expect(idleUpdateCheckDue(p, now + AUTO_UPDATE_IDLE_MS)).toBe(false);
-		// Receipts beside the state file are not turn state.
-		writeJsonFile(state, { activeTurns: {} });
-		writeJsonFile(path.join(scoped, `${"a".repeat(64)}-startup.json`), { activeTurns: { x: { sessionId: "x", turnId: "x", updatedAt: iso(0) } } });
-		expect(hostTurnInProgress(p, now)).toBe(false);
-		// A compaction between turns writes a marker with no turn ID that Stop never clears.
-		writeJsonFile(state, { activeTurns: { "s:-": { sessionId: "s", turnId: null, updatedAt: iso(0) } } });
-		expect(hostTurnInProgress(p, now)).toBe(false);
-		// Cancelled turns leave old markers; only the session's newest one is judged.
-		writeJsonFile(state, { activeTurns: {
-			"s:old": { sessionId: "s", turnId: "old", updatedAt: iso(AUTO_UPDATE_TURN_MAX_MS + 1000) },
-			"s:older": { sessionId: "s", turnId: "older", updatedAt: iso(AUTO_UPDATE_TURN_MAX_MS * 2) },
-		} });
-		expect(hostTurnInProgress(p, now)).toBe(false);
+		writeJsonFile(path.join(scoped, `${"a".repeat(64)}.json`), { activeTurns: {} });
+		expect(Date.now() - lastHostActivityMs(p)).toBeLessThan(10_000);
+		rmSync(path.join(p.state, "workspace-hooks"), { recursive: true });
+		writeFileSync(path.join(p.state, "workspace-hooks"), "not a directory");
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: Date.now(), status: "staged" });
+		expect(automaticUpdateDue(p, Date.now() + AUTO_UPDATE_QUIET_MS)).toBeNull();
 	});
-	it("updates ten minutes after Stop clears the turn", async () => {
-		const { home, p, deps } = autoSetup();
-		const file = path.join(p.state, "codex-hook.json");
-		writeJsonFile(file, { activeTurns: { t: { turnId: "t", updatedAt: new Date().toISOString() } } });
-		writeJsonFile(file, { activeTurns: {} });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
-		deps.now = () => Date.now() + AUTO_UPDATE_IDLE_MS + 1000;
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
-	});
+
+
 	it("never restarts a daemon that runs the organizational worker", async () => {
 		const { home, p, deps } = autoSetup();
 		writeJsonFile(path.join(p.state, "daemon.json"), { status: "running", organizationalWorkerConfigPath: "/etc/worker.json" });
-		expect(idleUpdateCheckDue(p, Date.now())).toBe(false);
+		expect(automaticUpdateDue(p, Date.now())).toBeNull();
 		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
 		expect(deps.inspect).not.toHaveBeenCalled();
 	});
-	it("records a deferral, not a failure, when a host becomes active as files are about to change", async () => {
-		const { home, p, deps } = autoSetup();
-		deps.update.mockImplementation(async (_home: string, options: any) => { recordHostActivity(p); options.beforeApply(); return { releaseId: newRelease } as any; });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred because a host became active");
-		const state = JSON.parse(readFileSync(path.join(p.state, "release-update.json"), "utf8"));
-		expect(state.status).toBe("deferred");
-		expect(state.checkedAtMs).toBeUndefined();
-	});
+
 	it("treats only running Crosshead hook processes as activity, and fails closed", () => {
 		const prefix = `2000 node /home/u/.crosshead/lib/runtime/r/dist/runtime/cli.js host-hook codex Stop\n`;
 		expect(hostHooksRunning(2000, () => prefix + "2002 claude\n2003 codex app-server\n2004 node /r/dist/runtime/cli.js update --check-idle")).toBe(false);
@@ -384,15 +443,7 @@ describe("published runtime automatic updates", () => {
 		expect(hostHooksRunning(1, () => "2002 node /r/dist/runtime/native-host-hook.js --host hermes")).toBe(true);
 		expect(hostHooksRunning(1, () => { throw new Error("ps unavailable"); })).toBe(true);
 	});
-	it("updates despite a stale active-turn marker without deleting saved hook state", async () => {
-		const { home, p, deps } = autoSetup();
-		const file = path.join(p.state, "codex-hook.json");
-		writeJsonFile(file, { activeTurns: { interrupted: { turnId: "old" } } });
-		const before = readFileSync(file, "utf8");
-		deps.now = () => Date.now() + AUTO_UPDATE_IDLE_MS + 1000;
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
-		expect(readFileSync(file, "utf8")).toBe(before);
-	});
+
 	it("permits idle updates during a durable billing pause and defers if it expires before apply", async () => {
 		const { home, p, deps } = autoSetup();
 		const profile = { apiBase: "https://crosshead.sh", npub: "fixture", name: "first" };
@@ -403,15 +454,15 @@ describe("published runtime automatic updates", () => {
 		const uploadPauses = { [uploadAccountKey(profile)]: { reason: "funding", until: now + 300_000 } };
 		const queue = path.join(p.state, "queue.json");
 		writeJsonFile(queue, { items: [item, { kind: "hot_write" }], uploadPauses });
-		expect(idleUpdateCheckDue(p, now)).toBe(false);
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
-		expect(deps.inspect).not.toHaveBeenCalled();
+		expect(deps.update).not.toHaveBeenCalled();
+		expect(automaticUpdateDue(p, now)).toBeNull();
 		writeJsonFile(queue, { items: [item], uploadPauses });
-		expect(idleUpdateCheckDue(p, now)).toBe(true);
+		expect(automaticUpdateDue(p, now)).toBe("switch");
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
 		expect(deps.update).toHaveBeenCalledOnce();
 		deps.now = () => now + 300_000;
-		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow("A host became active");
+		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow();
 		expect(JSON.parse(readFileSync(queue, "utf8")).items).toEqual([item]);
 	});
 	it("defers updates without breaking a host launch when a queued profile is invalid", async () => {
@@ -420,9 +471,9 @@ describe("published runtime automatic updates", () => {
 		writeJsonFile(path.join(p.state, "queue.json"), {
 			items: [{ kind: "warm_commit", identityScope: "fixture", profileName: "first" }], uploadPauses: {},
 		});
-		expect(idleUpdateCheckDue(p, deps.now())).toBe(false);
 		await expect(maintainRuntimeBeforeLaunch(home, 2000, deps)).resolves.toBe("");
-		expect(deps.inspect).not.toHaveBeenCalled();
+		expect(automaticUpdateDue(p, deps.now())).toBeNull();
+		expect(deps.update).not.toHaveBeenCalled();
 	});
 	it("waits for queued writes even when the interrupted host has exited", async () => {
 		const { home, p, deps } = autoSetup();
@@ -431,12 +482,7 @@ describe("published runtime automatic updates", () => {
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
 		expect(deps.update).not.toHaveBeenCalled();
 	});
-	it("rechecks running hooks after inspecting the release", async () => {
-		const { home, deps } = autoSetup();
-		deps.hooksRunning.mockReturnValueOnce(false).mockReturnValue(true);
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred");
-		expect(deps.update).not.toHaveBeenCalled();
-	});
+
 	it("recognizes native hosts and draining hooks, excludes the launcher, and fails closed", () => {
 		const prefix = `2000 codex /usr/bin/codex\n${process.pid} node /runtime/cli.js\n`;
 		expect(nativeHostProcessesRunning(2000, () => prefix)).toBe(false);
@@ -457,12 +503,7 @@ describe("published runtime automatic updates", () => {
 		expect(deps.inspect).toHaveBeenCalledOnce();
 		expect(deps.update).not.toHaveBeenCalled();
 	});
-	it("rechecks active work after fetching release metadata", async () => {
-		const { home, p, deps } = autoSetup();
-		deps.inspect.mockImplementation(async () => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{}] }); return { installed: oldRelease, available: newRelease, sha256: newDigest }; });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred");
-		expect(deps.update).not.toHaveBeenCalled();
-	});
+
 	it("never installs when the signed attestation cannot be verified", async () => {
 		const { home, p, deps } = autoSetup();
 		deps.verify.mockRejectedValue(new Error("untrusted signature"));
@@ -481,25 +522,22 @@ describe("published runtime automatic updates", () => {
 		expect(deps.verify).not.toHaveBeenCalled();
 		expect(deps.update).not.toHaveBeenCalled();
 	});
-	it("defers when a hook starts during signature verification", async () => {
-		const { home, deps } = autoSetup();
-		deps.hooksRunning.mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValue(true);
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred");
-		expect(deps.verify).toHaveBeenCalledOnce();
-		expect(deps.update).not.toHaveBeenCalled();
-	});
-	it("defers when active work begins during signature verification", async () => {
+
+	it("defers when active work begins during the download", async () => {
 		const { home, p, deps } = autoSetup();
-		deps.verify.mockImplementation(async () => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{}] }); });
-		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("deferred");
+		deps.stage.mockImplementation(async () => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{}] }); });
+		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
 		expect(deps.update).not.toHaveBeenCalled();
 	});
-	it("defers automatic installs while a hook process is running", async () => {
+
+	it("never switches while a hook process is running", async () => {
 		const { home, deps } = autoSetup();
 		deps.hooksRunning.mockReturnValue(true);
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
-		expect(deps.inspect).not.toHaveBeenCalled();
+		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.update).not.toHaveBeenCalled();
 	});
+
 	it("serializes policy changes with a running automatic install", async () => {
 		const { home, deps } = autoSetup();
 		let finish!: (value: any) => void;

@@ -1,5 +1,6 @@
 import { daemonOwnerIsLive, probeRuntimeDaemonHealth, readDaemonOwnershipState } from "./daemon-ownership";
 import { startDetachedRuntimeDaemon } from "./local-runtime";
+import { releaseSwitchInProgress } from "./runtime-idle-update";
 import { resolveRuntimePaths } from "./runtime-persistence";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -7,6 +8,8 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** Recover before dispatch, never replay an HTTP mutation after an ambiguous error. */
 export const ensureHookRuntime = async (home: string): Promise<void> => {
 	const paths = resolveRuntimePaths(home);
+	const switchDeadline = Date.now() + 8_000;
+	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) await pause(50);
 	const state = readDaemonOwnershipState(paths);
 	if (state && await probeRuntimeDaemonHealth(state)) return;
 	if ((process.env.CROSSHEAD_HOOK_AUTOSTART ?? process.env.ONLYBOTS_HOOK_AUTOSTART) === "0") {

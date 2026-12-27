@@ -1,20 +1,22 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
 import path from "path";
 import { execFileSync, spawn } from "child_process";
 import { loadProfile, writeJsonFile, type RuntimePaths } from "./runtime-persistence";
 import { uploadAccountKey } from "./upload-retry";
 
-/** Automatic updates wait until every host has been quiet this long. Open but
- * idle sessions do not block an update: their next hook runs the new release
- * through the stable bin wrappers. */
-export const AUTO_UPDATE_IDLE_MS = 10 * 60 * 1000;
-/** A turn that got a prompt but no Stop counts as in progress for this long.
- * Cancelled turns never receive Stop, so their markers must age out. */
-export const AUTO_UPDATE_TURN_MAX_MS = 2 * 60 * 60 * 1000;
-const DAEMON_RESPAWN_MS = 30 * 60 * 1000;
+/** A downloaded release is switched to once no host hook has run for this
+ * long. Agents may be mid-turn: turn state is on disk, each hook is its own
+ * process, and the next one runs the new release through the stable wrappers.
+ * Only a hook that is running during the switch needs protection. */
+export const AUTO_UPDATE_QUIET_MS = 60 * 1000;
+/** An Antigravity turn without a finish stops matching after this long. */
+export const HOST_TURN_MAX_MS = 2 * 60 * 60 * 1000;
 export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 export const AUTO_UPDATE_FAILED_RETRY_MS = 30 * 60 * 1000;
-const DAEMON_POLL_MS = 5 * 60 * 1000;
+const DAEMON_RESPAWN_MS = 30 * 60 * 1000;
+const DAEMON_SWITCH_RESPAWN_MS = 60 * 1000;
+const DAEMON_POLL_MS = 15 * 1000;
+const SWITCH_MAX_MS = 60 * 1000;
 
 /** Scan identity-scoped state for global and workspace bindings, plus the
  * legacy unscoped files for turns started before upgrading. */
@@ -82,33 +84,28 @@ export const hostHooksRunning = (excludePid: number, processTable = (): string =
 	} catch { return true; } // Unknown liveness must defer, never force an update.
 };
 
-/** True while some tracked host turn has a prompt but no Stop yet. Tool
- * calls such as Edit and long model output run no hook, so quiet hooks alone
- * do not prove a turn has ended. A session runs one turn at a time, so only
- * its newest marker counts: older ones belong to turns that were cancelled.
- * Markers without a turn ID come from compaction between turns. */
-export const hostTurnInProgress = (paths: RuntimePaths, now: number, maxAgeMs = AUTO_UPDATE_TURN_MAX_MS): boolean => {
-	const newestBySession = new Map<string, number>();
-	for (const file of hookStateFiles(paths)) {
-		let turns: unknown;
-		if (!existsSync(file)) continue;
-		turns = readJson(file)?.activeTurns; // Unreadable state defers the update.
-		if (!turns || typeof turns !== "object") continue;
-		for (const [key, turn] of Object.entries(turns as Record<string, { sessionId?: unknown; turnId?: unknown; updatedAt?: unknown }>)) {
-			if (typeof turn?.turnId !== "string" || !turn.turnId) continue;
-			const startedAt = typeof turn.updatedAt === "string" ? Date.parse(turn.updatedAt) : NaN;
-			if (!Number.isFinite(startedAt)) continue;
-			const session = typeof turn.sessionId === "string" && turn.sessionId ? turn.sessionId : key;
-			newestBySession.set(session, Math.max(newestBySession.get(session) ?? 0, startedAt));
-		}
-	}
-	for (const startedAt of newestBySession.values()) if (now - startedAt < maxAgeMs) return true;
-	return false;
+export const hostsQuiet = (paths: RuntimePaths, now: number, quietMs = AUTO_UPDATE_QUIET_MS): boolean => {
+	try { return now - lastHostActivityMs(paths) >= quietMs; }
+	catch { return false; } // Unknown activity must defer, never force an update.
 };
 
-export const hostsIdle = (paths: RuntimePaths, now: number, idleMs = AUTO_UPDATE_IDLE_MS): boolean => {
-	try { return now - lastHostActivityMs(paths) >= idleMs && !hostTurnInProgress(paths, now); }
-	catch { return false; } // Unknown turn state must defer, never force an update.
+const switchFile = (paths: RuntimePaths): string => path.join(paths.state, "release-switch.json");
+
+/** Held while the daemon is replaced, so that a hook starting in that moment
+ * waits for the new daemon instead of failing or starting a second one. */
+export const holdReleaseSwitch = (paths: RuntimePaths): (() => void) => {
+	writeJsonFile(switchFile(paths), { pid: process.pid, at: Date.now() });
+	return () => rmSync(switchFile(paths), { force: true });
+};
+
+/** A dead or overdue updater never holds hooks back. */
+export const releaseSwitchInProgress = (paths: RuntimePaths, now = Date.now()): boolean => {
+	try {
+		const { pid, at } = readJson(switchFile(paths));
+		if (!Number.isInteger(pid) || pid === process.pid || !Number.isFinite(at) || now - at > SWITCH_MAX_MS) return false;
+		process.kill(pid, 0);
+		return true;
+	} catch { return false; }
 };
 
 /** The organizational worker is restarted only by its operator, never by an
@@ -140,19 +137,21 @@ export const queueBlocksUpdate = (paths: RuntimePaths, now: number): boolean => 
 };
 
 /** Cheap in-process gate for the daemon: no network, no child process. The
- * spawned updater repeats every check while holding the update lock. */
-export const idleUpdateCheckDue = (paths: RuntimePaths, now = Date.now()): boolean => {
-	if ((process.env.CROSSHEAD_AUTO_UPDATE ?? process.env.ONLYBOTS_AUTO_UPDATE) === "0") return false;
+ * spawned updater repeats every check while holding the update lock.
+ * "check" looks for and downloads a release, whatever the hosts are doing.
+ * "switch" installs one already downloaded, and needs a quiet moment. */
+export const automaticUpdateDue = (paths: RuntimePaths, now = Date.now()): "check" | "switch" | null => {
+	if ((process.env.CROSSHEAD_AUTO_UPDATE ?? process.env.ONLYBOTS_AUTO_UPDATE) === "0") return null;
 	try {
 		const policyFile = path.join(paths.config, "updates.json");
-		if (existsSync(policyFile) && readJson(policyFile).mode !== "auto") return false;
-		if (queueBlocksUpdate(paths, now)) return false;
+		if (existsSync(policyFile) && readJson(policyFile).mode !== "auto") return null;
+		if (daemonRunsOrganizationalWorker(paths)) return null;
 		const stateFile = path.join(paths.state, "release-update.json");
 		const state = existsSync(stateFile) ? readJson(stateFile) : {};
+		if (state.status === "staged" && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
 		const wait = state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS;
-		if (now - (state.checkedAtMs ?? 0) < wait) return false;
-	} catch { return false; } // Unreadable policy or state: leave it to an explicit command.
-	return !daemonRunsOrganizationalWorker(paths) && hostsIdle(paths, now);
+		return now - (state.checkedAtMs ?? 0) >= wait ? "check" : null;
+	} catch { return null; } // Unreadable policy or state: leave it to an explicit command.
 };
 
 /** Runs for the daemon's lifetime. The updater is a detached CLI process
@@ -161,7 +160,7 @@ export const startIdleUpdateTimer = (
 	paths: RuntimePaths,
 	cliScriptPath: () => string | null,
 	pollMs = DAEMON_POLL_MS,
-	respawnMs = DAEMON_RESPAWN_MS,
+	respawnMs = { check: DAEMON_RESPAWN_MS, switch: DAEMON_SWITCH_RESPAWN_MS },
 	launch = (cli: string): number | undefined => {
 		// The daemon may have been started from a directory that no longer exists.
 		const child = spawn(process.execPath, [cli, "update", "--check-idle", "--home", paths.home], { detached: true, stdio: "ignore", cwd: paths.home });
@@ -173,17 +172,19 @@ export const startIdleUpdateTimer = (
 	let childPid: number | undefined;
 	// The updater's exit is never observed, so bound how often one is started
 	// even when it dies or defers before recording a check.
-	let launchedAt = -Infinity;
+	const launchedAt = { check: -Infinity, switch: -Infinity };
 	const childAlive = (): boolean => {
 		if (!childPid) return false;
 		try { process.kill(childPid, 0); return true; } catch { return false; }
 	};
 	const timer = setInterval(() => {
 		try {
-			if (childAlive() || Date.now() - launchedAt < respawnMs || !idleUpdateCheckDue(paths)) return;
+			if (childAlive()) return;
+			const due = automaticUpdateDue(paths);
+			if (!due || Date.now() - launchedAt[due] < respawnMs[due]) return;
 			const cli = cliScriptPath();
 			if (!cli) return;
-			launchedAt = Date.now();
+			launchedAt[due] = Date.now();
 			childPid = launch(cli);
 		} catch { /* The next poll retries. */ }
 	}, pollMs);

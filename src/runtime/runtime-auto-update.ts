@@ -2,8 +2,9 @@ import { existsSync, openSync, closeSync, readFileSync, readdirSync, rmSync, mkd
 import path from "path";
 import { execFileSync } from "child_process";
 import { ensureRuntimeHomeLayout, writeJsonFile, sanitizeLogValue, writeRuntimeLog } from "./runtime-persistence";
-import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, AUTO_UPDATE_IDLE_MS, daemonRunsOrganizationalWorker, hostHooksRunning, hostsIdle, queueBlocksUpdate } from "./runtime-idle-update";
-import { inspectInstalledRuntimeRelease, inspectPublishedRuntimeRelease, updateManagedRuntimeRelease } from "./local-runtime";
+import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, daemonRunsOrganizationalWorker, holdReleaseSwitch, hostHooksRunning, hostsQuiet, queueBlocksUpdate } from "./runtime-idle-update";
+import { applyStagedRuntimeRelease, discardStagedRuntimeRelease, inspectInstalledRuntimeRelease, inspectPublishedRuntimeRelease, stageManagedRuntimeRelease } from "./local-runtime";
+import { daemonOwnerIsLive, readDaemonOwnershipState } from "./daemon-ownership";
 import { verifyGitHubReleaseAttestation } from "./release-attestation";
 import semver from "semver";
 
@@ -73,9 +74,9 @@ export const assertNoLiveRuntimeHosts = (
 };
 
 /** Serializes all release installs and update-policy writes across CLI processes. */
-export const withRuntimeUpdateLock = async <T>(home: string | undefined, action: () => Promise<T> | T, ownerAlive = alive): Promise<T> => {
+export const withRuntimeUpdateLock = async <T>(home: string | undefined, action: () => Promise<T> | T, ownerAlive = alive, lockName = "release-update.lock"): Promise<T> => {
 	const paths = ensureRuntimeHomeLayout(home);
-	const lock = path.join(paths.state, "release-update.lock");
+	const lock = path.join(paths.state, lockName);
 	let fd: number | undefined;
 	const waitStarted = Date.now();
 	while (fd === undefined) {
@@ -103,84 +104,129 @@ export const withRuntimeUpdateLock = async <T>(home: string | undefined, action:
 
 type IdleUpdateDeps = {
 	inspect: typeof inspectPublishedRuntimeRelease;
-	update: typeof updateManagedRuntimeRelease;
 	verify: typeof verifyGitHubReleaseAttestation;
+	stage: typeof stageManagedRuntimeRelease;
+	update: typeof applyStagedRuntimeRelease;
 	alive: (pid: number) => boolean;
 	hooksRunning: (excludePid: number) => boolean;
 	now: () => number;
 };
 const idleUpdateDeps = (): IdleUpdateDeps => ({
 	inspect: inspectPublishedRuntimeRelease,
-	update: updateManagedRuntimeRelease,
 	verify: verifyGitHubReleaseAttestation,
+	stage: stageManagedRuntimeRelease,
+	update: applyStagedRuntimeRelease,
 	alive,
 	hooksRunning: hostHooksRunning,
 	now: () => Date.now(),
 });
+type Paths = ReturnType<typeof ensureRuntimeHomeLayout>;
 
+/** How long a switch waits for running hooks to finish before it is called off. */
+const HOOK_DRAIN_MS = 5_000;
 class HostBecameActive extends Error {}
 
-/** Installs a newer attested release once every host has been quiet for
- * AUTO_UPDATE_IDLE_MS and no turn is in progress. Sessions that are open but
- * idle do not block it. Every
- * outcome that reached the network is recorded in release-update.json. Call
- * while holding the update lock. */
-const installWhenIdle = async (paths: ReturnType<typeof ensureRuntimeHomeLayout>, excludePid: number, deps: IdleUpdateDeps): Promise<string> => {
-	const policy = runtimeUpdatePolicy(paths.home);
+const updateStateFile = (paths: Paths): string => path.join(paths.state, "release-update.json");
+const readUpdateState = (paths: Paths): any => existsSync(updateStateFile(paths)) ? read(updateStateFile(paths)) : {};
+const automaticUpdatesOff = (paths: Paths): boolean =>
+	runtimeUpdatePolicy(paths.home).mode === "manual" || (process.env.CROSSHEAD_AUTO_UPDATE ?? process.env.ONLYBOTS_AUTO_UPDATE) === "0" || daemonRunsOrganizationalWorker(paths);
+const failed = (paths: Paths, error: unknown, now: number): string => {
+	const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));
+	discardStagedRuntimeRelease(paths.home);
+	writeJsonFile(updateStateFile(paths), { checkedAtMs: now, status: "failed", error: message });
+	return `Crosshead automatic update failed: ${message}. Check with crosshead doctor; retry with crosshead update --sha256 <trusted-digest>.`;
+};
+const isNewer = (available: string, installed: string): boolean => {
+	const candidate = available.match(RELEASE_ID), current = installed.match(RELEASE_ID);
+	return Boolean(candidate && current && semver.valid(candidate[1]) && semver.valid(current[1]) && semver.gt(candidate[1]!, current[1]!));
+};
+
+/** Looks for a newer attested release and downloads it beside the installed
+ * one. Hosts may be busy: nothing they use is touched. Every outcome that
+ * reached the network is recorded in release-update.json. */
+const stageWhenDue = async (paths: Paths, deps: IdleUpdateDeps, timeoutMs: number): Promise<string> => {
+	if (automaticUpdatesOff(paths)) return "";
 	const installed = inspectInstalledRuntimeRelease(paths).releaseId;
-	if (policy.mode === "manual" || (process.env.CROSSHEAD_AUTO_UPDATE ?? process.env.ONLYBOTS_AUTO_UPDATE) === "0") return "";
-	if (daemonRunsOrganizationalWorker(paths)) return "";
 	if (!installed) return "Crosshead automatic update skipped: this install does not identify a managed release. Repair it with crosshead update --sha256 <trusted-digest>.";
-	const busy = (): boolean => queueBlocksUpdate(paths, deps.now()) || !hostsIdle(paths, deps.now()) || deps.hooksRunning(excludePid);
-	if (busy()) return "";
-	const stateFile = path.join(paths.state, "release-update.json");
-	const state = existsSync(stateFile) ? read(stateFile) : {};
+	const state = readUpdateState(paths);
 	if (deps.now() - (state.checkedAtMs ?? 0) < (state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS)) return "";
+	let release: Awaited<ReturnType<typeof inspectPublishedRuntimeRelease>>;
+	try { release = await deps.inspect(paths.home); }
+	catch (error) {
+		if (state.status !== "staged") return failed(paths, error, deps.now());
+		// Being offline does not invalidate a release that was already verified.
+		writeJsonFile(updateStateFile(paths), { ...state, checkedAtMs: deps.now() });
+		return "";
+	}
 	try {
-		const release = await deps.inspect(paths.home);
 		if (release.available === installed) {
-			writeJsonFile(stateFile, { checkedAtMs: deps.now(), ...release, status: "current" });
+			discardStagedRuntimeRelease(paths.home);
+			writeJsonFile(updateStateFile(paths), { checkedAtMs: deps.now(), ...release, status: "current" });
 			return "";
 		}
-		const candidate = release.available.match(RELEASE_ID);
-		const current = installed.match(RELEASE_ID);
-		if (!candidate || !current || !semver.valid(candidate[1]) || !semver.valid(current[1]) ||
-			!semver.gt(candidate[1], current[1]) || !/^[a-f0-9]{64}$/.test(release.sha256) ||
-			candidate[2] !== release.sha256.slice(0, 12)) {
+		if (!isNewer(release.available, installed) || !/^[a-f0-9]{64}$/.test(release.sha256) ||
+			!release.available.endsWith(`-${release.sha256.slice(0, 12)}`)) {
 			throw new Error("Published release metadata is invalid or is not newer than the installed release");
 		}
-		// Deferrals are not throttled: the next idle window retries the install.
-		const deferred = (stage: string): string => {
-			writeJsonFile(stateFile, { ...state, installed, available: release.available, status: "deferred", deferredAtMs: deps.now() });
-			return `Crosshead ${stage} available; deferred until hosts have been idle for ${AUTO_UPDATE_IDLE_MS / 60_000} minutes.`;
-		};
-		// Check again after network I/O for turns that started meanwhile.
-		if (busy()) return deferred("update");
-		await deps.verify(candidate[1], release.sha256);
-		if (busy()) return deferred("verified update");
+		if (state.status !== "staged" || state.available !== release.available || state.sha256 !== release.sha256) {
+			await deps.verify(release.available.match(RELEASE_ID)![1]!, release.sha256);
+			await deps.stage(paths.home, { trustedSha256: release.sha256, expectedReleaseId: release.available, timeoutMs });
+		}
+		writeJsonFile(updateStateFile(paths), { checkedAtMs: deps.now(), installed, available: release.available, sha256: release.sha256, status: "staged" });
+		return "";
+	} catch (error) { return failed(paths, error, deps.now()); }
+};
+
+/** Switches to the downloaded release in a quiet moment. Call while holding
+ * the update lock. A switch that is called off is retried at the next one. */
+const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdateDeps): Promise<string> => {
+	if (automaticUpdatesOff(paths)) return "";
+	const state = readUpdateState(paths);
+	if (state.status !== "staged") return "";
+	const installed = inspectInstalledRuntimeRelease(paths).releaseId;
+	if (!installed || !isNewer(state.available, installed)) {
+		// An operator installed this release, or a newer one, in the meantime.
+		discardStagedRuntimeRelease(paths.home);
+		rmSync(updateStateFile(paths), { force: true });
+		return "";
+	}
+	const busy = (): boolean => queueBlocksUpdate(paths, deps.now()) || !hostsQuiet(paths, deps.now()) || deps.hooksRunning(excludePid);
+	const version = state.available.match(RELEASE_ID)![1];
+	if (busy()) return "";
+	let releaseHooks: (() => void) | undefined;
+	try {
 		const updated = await deps.update(paths.home, {
-			trustedSha256: release.sha256, timeoutMs: 45_000, expectedReleaseId: release.available,
-			beforeApply: () => {
-				if (busy()) throw new HostBecameActive("A host became active during the update");
+			expectedReleaseId: state.available,
+			beforeApply: () => { if (busy()) throw new HostBecameActive(); },
+			// A hook that started since then may be talking to the daemon. Let it
+			// finish, then hold new ones back for the moment the daemon restarts.
+			beforeRestart: async () => {
+				const deadline = Date.now() + HOOK_DRAIN_MS;
+				while (deps.hooksRunning(excludePid)) {
+					if (Date.now() >= deadline) throw new HostBecameActive();
+					await new Promise(resolve => setTimeout(resolve, 100));
+				}
+				releaseHooks = holdReleaseSwitch(paths);
 			},
 		});
-		if (updated.releaseId !== release.available) throw new Error("Installed release did not match the verified release");
-		writeJsonFile(stateFile, { checkedAtMs: deps.now(), installed: release.available, available: release.available, previous: installed, status: "updated" });
-		return `Crosshead automatically updated to ${candidate[1]} (signed release verified).`;
+		if (updated.releaseId !== state.available) throw new Error("Installed release did not match the verified release");
+		writeJsonFile(updateStateFile(paths), { checkedAtMs: deps.now(), installed: state.available, available: state.available, previous: installed, status: "updated" });
+		return `Crosshead automatically updated to ${version} (signed release verified).`;
 	} catch (error) {
-		if (error instanceof HostBecameActive) {
-			writeJsonFile(stateFile, { ...state, installed, status: "deferred", deferredAtMs: deps.now() });
-			return "Crosshead verified update available; deferred because a host became active during the install.";
-		}
-		const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));
-		writeJsonFile(stateFile, { checkedAtMs: deps.now(), status: "failed", error: message });
-		return `Crosshead automatic update failed: ${message}. Check with crosshead doctor; retry with crosshead update --sha256 <trusted-digest>.`;
-	}
+		if (error instanceof HostBecameActive) return `Crosshead ${version} is ready; the switch was called off because a host became active.`;
+		return failed(paths, error, deps.now());
+	} finally { releaseHooks?.(); }
 };
+
+const daemonMayBeRunning = (paths: Paths): boolean => {
+	try { return daemonOwnerIsLive(readDaemonOwnershipState(paths)); }
+	catch { return true; } // Unknown ownership must not slow down or stop a launch.
+};
+const STAGE_LOCK = "release-stage.lock";
 
 /** A launcher holds its PID for its entire host lifetime (the shell uses exec).
  * Concurrent launchers serialize maintenance. The lease only guards manual
- * updates; an automatic update needs quiet hosts, not closed ones. */
+ * updates; an automatic update needs a quiet moment, not closed hosts. */
 export const maintainRuntimeBeforeLaunch = async (home: string | undefined, hostPid: number, deps: IdleUpdateDeps = idleUpdateDeps()): Promise<string> => {
 	if (!Number.isInteger(hostPid) || hostPid <= 1) throw new Error("A valid launcher PID is required");
 	const paths = ensureRuntimeHomeLayout(home);
@@ -192,17 +238,23 @@ export const maintainRuntimeBeforeLaunch = async (home: string | undefined, host
 				if (!/^\d+\.json$/.test(file)) continue;
 				if (!deps.alive(Number(file.slice(0, -5)))) rmSync(path.join(leases, file));
 			}
-			return await installWhenIdle(paths, hostPid, deps);
+			// A running daemon downloads in the background, so a launch never waits
+			// for that. Without one, nothing else would fetch the release.
+			const problem = daemonMayBeRunning(paths) ? ""
+				: await withRuntimeUpdateLock(paths.home, () => stageWhenDue(paths, deps, 45_000), deps.alive, STAGE_LOCK);
+			return problem || await switchWhenQuiet(paths, hostPid, deps);
 		} finally {
 			writeJsonFile(path.join(leases, `${hostPid}.json`), { pid: hostPid, startedAt: new Date().toISOString() });
 		}
 	}, deps.alive);
 };
 
-/** Entry point for the daemon's detached updater (`update --check-idle`). */
+/** Entry point for the daemon's detached updater (`update --check-idle`). The
+ * download has its own lock, so it never holds up a host launch. */
 export const maintainRuntimeWhenIdle = async (home: string | undefined, deps: IdleUpdateDeps = idleUpdateDeps()): Promise<string> => {
 	const paths = ensureRuntimeHomeLayout(home);
-	const result = await withRuntimeUpdateLock(paths.home, () => installWhenIdle(paths, process.pid, deps), deps.alive);
+	const problem = await withRuntimeUpdateLock(paths.home, () => stageWhenDue(paths, deps, 120_000), deps.alive, STAGE_LOCK);
+	const result = problem || await withRuntimeUpdateLock(paths.home, () => switchWhenQuiet(paths, process.pid, deps), deps.alive);
 	if (result) writeRuntimeLog(paths, "update.auto", { result });
 	return result;
 };

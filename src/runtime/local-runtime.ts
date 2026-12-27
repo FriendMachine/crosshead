@@ -17,6 +17,7 @@ import { shellQuote, writeManagedFile } from "./adapter-utils";
 import { renderAgentMarkText } from "../protocol/agent-mark";
 import {
 	chmodSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -1623,7 +1624,8 @@ const downloadRuntimeRelease = async (
 	trustedSha256?: string,
 	timeoutMs = 120_000,
 	expectedReleaseId?: string,
-	beforeApply?: () => void
+	beforeApply?: () => void,
+	stagedRoot?: string
 ): Promise<DownloadedRuntimeRelease> => {
 	const baseUrl = resolveReleaseUpdateBaseUrl(paths, explicitBaseUrl);
 	if (!trustedSha256 || !/^[a-f0-9]{64}$/.test(trustedSha256)) {
@@ -1690,8 +1692,11 @@ const downloadRuntimeRelease = async (
 		if (!existsSync(npmExecutable)) throw new Error(`Runtime update cannot find npm beside ${process.execPath}`);
 		await runRuntimeInstallCommand(npmExecutable, ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--fetch-timeout=15000", "--fetch-retries=1"], stageRoot, timeoutMs);
 		beforeApply?.();
-		rmSync(releaseRoot, { recursive: true, force: true });
-		renameSync(stageRoot, releaseRoot);
+		const destination = stagedRoot ? path.join(stagedRoot, releaseId) : releaseRoot;
+		// Only one release is ever waiting to be installed.
+		rmSync(stagedRoot ?? releaseRoot, { recursive: true, force: true });
+		mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+		renameSync(stageRoot, destination);
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}
@@ -1890,6 +1895,41 @@ export const updateManagedRuntimeRelease = async (
 	return applyRuntimeRelease(paths, previousRelease, specs, release, options);
 };
 
+const stagedReleasesRoot = (paths: RuntimePaths): string => path.join(paths.libRuntime, ".staged");
+
+/** Downloads, verifies and unpacks a release beside the installed one, without
+ * touching anything a host or the daemon uses. */
+export const stageManagedRuntimeRelease = async (
+	home: string | undefined,
+	options: { trustedSha256: string; expectedReleaseId: string; timeoutMs?: number }
+): Promise<void> => {
+	const paths = ensureRuntimeHomeLayout(home);
+	await downloadRuntimeRelease(paths, undefined, options.trustedSha256, options.timeoutMs, options.expectedReleaseId, undefined, stagedReleasesRoot(paths));
+};
+
+export const discardStagedRuntimeRelease = (home?: string): void =>
+	rmSync(stagedReleasesRoot(resolveRuntimePaths(home)), { recursive: true, force: true });
+
+/** Installs the staged release. The staged copy is kept until that succeeds,
+ * so a switch that is called off can be retried without another download. */
+export const applyStagedRuntimeRelease = async (
+	home: string | undefined,
+	options: { expectedReleaseId: string; beforeApply?: () => void; beforeRestart?: () => Promise<void> }
+): Promise<RuntimeReleaseUpdateResult> => {
+	const paths = ensureRuntimeHomeLayout(home);
+	const staged = path.join(stagedReleasesRoot(paths), options.expectedReleaseId);
+	if (inspectInstalledRuntimeRelease(paths).releaseId === options.expectedReleaseId) throw new Error("The staged release is already installed");
+	if (!existsSync(path.join(staged, "dist", "runtime", "local-runtime.js"))) throw new Error("The staged release is missing");
+	const releaseRoot = path.join(paths.libRuntime, options.expectedReleaseId);
+	rmSync(releaseRoot, { recursive: true, force: true });
+	cpSync(staged, releaseRoot, { recursive: true, verbatimSymlinks: true });
+	const result = await adoptUnpackedRuntimeRelease(home, options.expectedReleaseId, {
+		baseUrl: resolveReleaseUpdateBaseUrl(paths), beforeApply: options.beforeApply, beforeRestart: options.beforeRestart,
+	});
+	discardStagedRuntimeRelease(home);
+	return result;
+};
+
 /** Makes an unpacked release the installed one: launchers, adapters, the
  * install record and the daemon. Rolls the managed files back on failure. */
 const applyRuntimeRelease = async (
@@ -1897,12 +1937,14 @@ const applyRuntimeRelease = async (
 	previousRelease: InstalledRuntimeRelease,
 	specs: ManagedAdapterReinstallSpec[],
 	release: DownloadedRuntimeRelease,
-	options: { restart?: boolean; beforeApply?: () => void }
+	options: { restart?: boolean; beforeApply?: () => void; beforeRestart?: () => Promise<void> }
 ): Promise<RuntimeReleaseUpdateResult> => {
 	// A release must not leave launchers pointing at a half-applied installation.
 	// Keep credentials, memory and queued writes outside this file-level rollback.
 	const protectedFiles = new Set([
 		path.join(paths.config, "runtime.json"),
+		// Otherwise a rolled-back update still counts as installed and is never retried.
+		path.join(paths.state, "installed-release.json"),
 		path.join(paths.bin, "crosshead"), path.join(paths.bin, "xhd"),
 		path.join(paths.bin, "onlybotsctl"), path.join(paths.bin, "crossheadd"), path.join(paths.bin, "onlybotsd"),
 		...RUNTIME_ADAPTER_NAMES.flatMap(name => [
@@ -1926,7 +1968,9 @@ const applyRuntimeRelease = async (
 	try {
 		options.beforeApply?.();
 		const reapplied = await reapplyManagedRuntimeRelease(paths, release, specs);
-		restartAttempted = options.restart !== false && priorDaemon.status === "running";
+		const restart = options.restart !== false && priorDaemon.status === "running";
+		if (restart) await options.beforeRestart?.();
+		restartAttempted = restart;
 		const daemon = await restartRuntimeDaemonIfNeeded(paths, release, options.restart !== false);
 		return {
 			previousReleaseId: previousRelease.releaseId,
@@ -1961,7 +2005,7 @@ const applyRuntimeRelease = async (
 export const adoptUnpackedRuntimeRelease = async (
 	home: string | undefined,
 	releaseId: string,
-	options: { restart?: boolean; baseUrl?: string } = {}
+	options: { restart?: boolean; baseUrl?: string; beforeApply?: () => void; beforeRestart?: () => Promise<void> } = {}
 ): Promise<RuntimeReleaseUpdateResult> => {
 	readWorkspaceHookPolicy(resolveRuntimePaths(home));
 	const paths = ensureRuntimeHomeLayout(home);

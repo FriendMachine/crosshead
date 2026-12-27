@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,7 +8,7 @@ import { expect, it, vi } from "vitest";
 import { LocalRuntimeClient } from "../../src/runtime/local-client";
 import { installRuntimeCore, OnlyBotsLocalRuntimeDaemon, reapplyManagedRuntimeRelease, uninstallRuntimeCore } from "../../src/runtime/local-runtime";
 import { installNativeHostAdapter } from "../../src/runtime/native-host-adapter";
-import { hostHooksRunning, hostTurnInProgress } from "../../src/runtime/runtime-idle-update";
+import { hostHooksRunning } from "../../src/runtime/runtime-idle-update";
 import { resolveRuntimePaths } from "../../src/runtime/runtime-persistence";
 
 const repo = path.resolve(__dirname, "../..");
@@ -37,7 +37,8 @@ it("recalls and saves Antigravity turns by transcript user row across repeated p
 	const daemon = new OnlyBotsLocalRuntimeDaemon(home);
 	const paths = resolveRuntimePaths(home);
 	const client = new LocalRuntimeClient({ home, timeoutMs: 3_000 });
-	const busy = () => hostTurnInProgress(paths, Date.now());
+	const turns = path.join(paths.state, "agy-turns");
+	const busy = () => readdirSync(turns).some(name => name.endsWith(".json") && JSON.parse(readFileSync(path.join(turns, name), "utf8")).activeTurns?.current?.turnId);
 	const prompt = "Find the ledger migration flag.";
 	const answer = "Use sunrise-7b41 for the maintenance migration.";
 	const nextPrompt = "Find the ledger rollback flag.";
