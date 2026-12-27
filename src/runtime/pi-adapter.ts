@@ -13,6 +13,7 @@ import {
   upsertRuntimeAdapterRecord,
 } from "./local-runtime";
 import { nowIso, parseArgs, writeManagedFile } from "./adapter-utils";
+import { ARCHIVE_RECALL_BUDGET } from "./archive-recall";
 import { appendVerifiedArchiveContext, buildRuntimeStartupFreshness, renderRuntimeStartupContext } from "./startup-context";
 import { loadProfile } from "./runtime-persistence";
 
@@ -387,10 +388,7 @@ export class PiEmbeddedRuntime {
 					includeLayeredContext: false,
 				},
 				includeResumeBrief: false,
-				budget: {
-					maxFragments: 3,
-					maxTokens: 1200,
-				},
+				budget: { ...ARCHIVE_RECALL_BUDGET },
 				hotMemorySnapshot: preTurnHotMemory ?? { scope: "all", scopes: [] },
       },
       metadata: {
