@@ -6,7 +6,7 @@ import { isNativeHost, nativeHostFromCli, type NativeHost } from "../native-host
 import { parseArgs } from "../local-runtime";
 import { ensureRuntimeHomeLayout, loadProfile, loadRuntimeConfig } from "../runtime-persistence";
 import { billingFromCli } from "./billing";
-import { installCoreFromCli, keygenFromCli, statusFromCli } from "./core";
+import { assertProfileService, installCoreFromCli, keygenFromCli, statusFromCli } from "./core";
 import { DEFAULT_CHECKOUT_CREDIT_UNITS } from "../billing-remediation";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -165,6 +165,8 @@ export const quickstartFromCli = async (argv: string[], paths: QuickstartCliPath
 	const memoryMode = typeof flags["memory-mode"] === "string" ? flags["memory-mode"] : "assist";
 	const workspaceScope = typeof flags["workspace-scope"] === "string" ? flags["workspace-scope"] : "repo";
 	const adapter = selectedAdapter(flags);
+	const savedProfile = loadProfile(resolveRuntimePaths(home), profileName);
+	if (savedProfile) assertProfileService(savedProfile, apiBase);
 	if (flags["dry-run"]) {
 		const preview = { applied: false, scope: "legacy", adapter, profile: profileName,
 			home: resolveRuntimePaths(home).home, workspaceRoot: typeof flags["workspace-root"] === "string" ? path.resolve(flags["workspace-root"]) : process.cwd(),
