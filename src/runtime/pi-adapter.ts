@@ -389,7 +389,7 @@ export class PiEmbeddedRuntime {
 				includeResumeBrief: false,
 				budget: {
 					maxFragments: 3,
-					maxTokens: 360,
+					maxTokens: 1200,
 				},
 				hotMemorySnapshot: preTurnHotMemory ?? { scope: "all", scopes: [] },
       },
