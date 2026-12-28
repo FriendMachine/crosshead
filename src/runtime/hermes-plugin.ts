@@ -25,7 +25,7 @@ def _text(value):
 def _send(event, turn):
     try:
         result = subprocess.run(_COMMAND, input=json.dumps(dict(turn, event=event)), text=True,
-                                capture_output=True, timeout=15, check=False)
+                                capture_output=True, timeout=30, check=False)
         value = json.loads(result.stdout)
         if result.returncode or not value.get("ok"):
             raise RuntimeError("delivery failed")

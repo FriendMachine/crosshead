@@ -1,6 +1,6 @@
 import { daemonOwnerIsLive, probeRuntimeDaemonHealth, readDaemonOwnershipState } from "./daemon-ownership";
 import { startDetachedRuntimeDaemon } from "./local-runtime";
-import { recordHostActivity, releaseSwitchInProgress } from "./runtime-idle-update";
+import { HOOK_SWITCH_WAIT_MS, recordHostActivity, releaseSwitchInProgress } from "./runtime-idle-update";
 import { resolveRuntimePaths } from "./runtime-persistence";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -11,16 +11,18 @@ export const ensureHookRuntime = async (home: string): Promise<void> => {
 	// Record first, then look: an updater that misses this hook has already
 	// written its marker, and one that sees it calls the switch off.
 	recordHostActivity(paths);
-	const switchDeadline = Date.now() + 8_000;
+	const switchDeadline = Date.now() + HOOK_SWITCH_WAIT_MS;
 	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) await pause(50);
 	// A daemon that is being replaced must not be used, nor raced by a second one.
 	const restarting = () => releaseSwitchInProgress(paths) === "restarting";
 	const state = readDaemonOwnershipState(paths);
 	if (!restarting() && state && await probeRuntimeDaemonHealth(state)) return;
-	if ((process.env.CROSSHEAD_HOOK_AUTOSTART ?? process.env.ONLYBOTS_HOOK_AUTOSTART) === "0") {
+	// The updater starts the daemon itself once the files are complete.
+	const switching = releaseSwitchInProgress(paths) !== null;
+	if (!switching && (process.env.CROSSHEAD_HOOK_AUTOSTART ?? process.env.ONLYBOTS_HOOK_AUTOSTART) === "0") {
 		throw new Error("Crosshead daemon is unavailable and hook autostart is disabled; run crosshead start");
 	}
-	if (!restarting() && !daemonOwnerIsLive(state)) {
+	if (!switching && !daemonOwnerIsLive(state)) {
 		// A coding hook cannot authorize restarting a paid organizational worker,
 		// nor silently replace it with a daemon lacking its worker configuration.
 		if (state?.organizationalWorkerConfigPath) {

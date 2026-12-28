@@ -16,6 +16,7 @@ const unpack = (directory: string, version: string) => {
 	symlinkSync(path.join(repo, "node_modules"), path.join(directory, "node_modules"));
 };
 const cli = (...args: string[]) => execFileSync(path.join(home, "bin", "crosshead"), args, { env, cwd: project, encoding: "utf8" });
+const launcher = () => readFileSync(path.join(home, "bin", "crosshead"), "utf8");
 const daemon = () => JSON.parse(readFileSync(path.join(home, "state", "daemon.json"), "utf8"));
 const command = (pid: number) => execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" });
 const hook = (event: string, sessionId: string, payload: object) => new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
@@ -47,10 +48,9 @@ afterEach(() => {
 
 it("switches releases under an open turn, and undoes a switch whose daemon does not start", async () => {
 	const { maintainRuntimeWhenIdle } = await import("../../src/runtime/runtime-auto-update");
-	const { applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } = await import("../../src/runtime/local-runtime");
+	const { adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } = await import("../../src/runtime/local-runtime");
 	const marker = path.join(home, "state", "release-switch.json");
 	const staged = path.join(home, "lib", "runtime", ".staged");
-	const launcher = () => readFileSync(path.join(home, "bin", "crosshead"), "utf8");
 	const phase = () => { try { return JSON.parse(readFileSync(marker, "utf8")).phase; } catch { return null; } };
 	let hookRunning = true, broken = true, ahead = 61_000;
 	const deps = {
@@ -64,6 +64,7 @@ it("switches releases under an open turn, and undoes a switch whose daemon does 
 		stage: stageDownloadedRuntimeRelease,
 		staged: stagedRuntimeReleaseExists,
 		update: applyStagedRuntimeRelease,
+		restore: adoptUnpackedRuntimeRelease,
 		alive: (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } },
 		// At first, a hook got in just before the marker that holds new ones back.
 		hooksRunning: () => hookRunning && existsSync(marker),
@@ -127,3 +128,50 @@ it("switches releases under an open turn, and undoes a switch whose daemon does 
 	expect((await hook("Stop", "open", { last_assistant_message: "A batch holds exactly 37 items.", transcript_path: transcript, stop_hook_active: false })).code).toBe(0);
 	await vi.waitFor(() => expect(cli("memory", "hot", "--profile", "local", "--json")).toContain("37 items"), { timeout: 5_000, interval: 250 });
 }, 90_000);
+
+it.each([["finishes an interrupted install", false], ["goes back to the previous release when an interrupted install cannot be finished", true]])("%s", async (_label, broken) => {
+	const { maintainRuntimeWhenIdle } = await import("../../src/runtime/runtime-auto-update");
+	const { adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } = await import("../../src/runtime/local-runtime");
+	// Killed right after the core was installed: launchers and record name the new
+	// release, while the adapters and the running daemon are still the old one.
+	const release = path.join(home, "lib", "runtime", next);
+	unpack(release, "0.8.2");
+	if (broken) writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+	for (const file of ["bin/crosshead", "bin/xhd", "bin/onlybotsctl", "bin/crossheadd", "bin/onlybotsd", "state/installed-release.json"].map(name => path.join(home, name))) {
+		writeFileSync(file, readFileSync(file, "utf8").replaceAll(current, next));
+	}
+	writeFileSync(path.join(home, "state", "release-update.json"), JSON.stringify({ checkedAtMs: Date.now(), installed: current, available: next, sha256: "b".repeat(64), status: "switching" }));
+	expect(command(daemon().pid)).toContain(current);
+	const unused = async () => { throw new Error("The network is not needed"); };
+	const result = await maintainRuntimeWhenIdle(home, {
+		inspect: unused, verify: unused, download: unused, stage: stageDownloadedRuntimeRelease, staged: stagedRuntimeReleaseExists,
+		update: applyStagedRuntimeRelease, restore: adoptUnpackedRuntimeRelease, alive: () => true, hooksRunning: () => false, now: () => Date.now() + 61_000,
+	});
+	const expected = broken ? current : next;
+	expect(result).toContain(broken ? "automatic update failed" : "automatically updated to 0.8.2");
+	expect(launcher()).toContain(expected);
+	expect(JSON.parse(readFileSync(path.join(home, "state", "installed-release.json"), "utf8")).releaseId).toBe(expected);
+	// After a failed start the next hook brings the daemon back.
+	expect(await hook("UserPromptSubmit", "after", { prompt: "Is anything saved?" })).toMatchObject({ code: 0, stderr: "" });
+	expect(command(daemon().pid)).toContain(expected);
+}, 60_000);
+
+it("keeps settings edited while the files are being installed", async () => {
+	const { adoptUnpackedRuntimeRelease } = await import("../../src/runtime/local-runtime");
+	const release = path.join(home, "lib", "runtime", next);
+	unpack(release, "0.8.2");
+	const settings = [path.join(project, ".claude", "settings.json"), path.join(project, ".claude", "settings.local.json"), path.join(root, ".claude", "settings.json")].filter(existsSync);
+	// The user edits while another part is installed. The adapter then builds on that edit, and the daemon fails to start.
+	const edit = settings.map(file => `fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(file)}, "utf8")), userEdit: true }));`).join("");
+	const core = path.join(release, "dist", "runtime", "local-runtime.js");
+	writeFileSync(core, `${readFileSync(core, "utf8")}
+const install = exports.installRuntimeCore;
+Object.defineProperty(exports, "installRuntimeCore", { value: async options => { const result = await install(options); const fs = require("fs"); ${edit} return result; } });
+`);
+	writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+	await expect(adoptUnpackedRuntimeRelease(home, next)).rejects.toThrow();
+	expect(settings.length).toBeGreaterThan(0);
+	for (const file of settings) expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ userEdit: true });
+	expect(launcher()).toContain(current);
+	expect(command(daemon().pid)).toContain(current);
+}, 60_000);

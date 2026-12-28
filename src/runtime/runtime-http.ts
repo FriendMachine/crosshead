@@ -7,6 +7,7 @@ import { parseMailCommand } from "./agent-mail";
 import path from "path";
 import { IncomingMessage, ServerResponse } from "http";
 
+import { recordHostActivity } from "./runtime-idle-update";
 import type { RuntimeLifecycleEventRequest } from "./lifecycle-engine";
 import type { OnlyBotsLocalRuntimeDaemon, RuntimeAttachRequest, RuntimeDetachRequest } from "./local-runtime";
 import { OrganizationalWorkerFederationStatusError } from "./organizational-worker-federation-protocol";
@@ -463,6 +464,8 @@ export const handleRuntimeDaemonRequest = async (
 				return;
 			}
 			if (request.method === "POST" && url.pathname === "/v1/events") {
+				// OMP sends its turns here directly, without a hook process to notice.
+				recordHostActivity(paths);
 				const body = (await readBody(request)) as RuntimeLifecycleEventRequest;
 				const result = await daemon.submitLifecycleEvent(body);
 				sendJson(response, 200, result);

@@ -60,12 +60,15 @@ describe("hook daemon recovery", () => {
 		await waiting;
 		const running = loadDaemonState(paths);
 		expect(await probeRuntimeDaemonHealth(running)).toBe(true);
-		await stopDetachedRuntimeDaemon(home);
+		// Neither a daemon about to stop nor one of the hook's own is used.
 		hold("restarting");
+		await expect(ensureHookRuntime(home)).rejects.toThrow("daemon is unavailable");
+		await stopDetachedRuntimeDaemon(home);
+		hold("installing");
 		await expect(ensureHookRuntime(home)).rejects.toThrow("daemon is unavailable");
 		expect(loadDaemonState(paths).status).not.toBe("running");
 		rmSync(marker);
-	}), 30_000);
+	}), 45_000);
 
 	it("honors disabled autostart and refuses to relaunch a paid worker", async () => fixture(async home => {
 		vi.stubEnv("ONLYBOTS_HOOK_AUTOSTART", "0");

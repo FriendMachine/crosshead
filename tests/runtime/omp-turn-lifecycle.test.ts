@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { hardenOmpExtensionSource } from "../../src/runtime/omp-adapter";
 import { OMP_EXTENSION_SOURCE } from "../../src/runtime/omp-extension-template";
@@ -141,4 +145,36 @@ describe("OMP turn lifecycle", () => {
       summary: "Failed a hooked turn.", taskSucceeded: null, transcript: [{ role: "user", content: "fix the build" }],
     })]);
   });
+});
+
+it("waits for an automatic update to replace the daemon before it sends a turn", async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "crosshead-omp-update-"));
+  try {
+    const state = path.join(home, "state");
+    mkdirSync(state);
+    const daemon = (port: number) => writeFileSync(path.join(state, "daemon.json"), JSON.stringify({ status: "running", port, controlToken: "t" }));
+    daemon(1111);
+    const marker = path.join(state, "release-switch.json");
+    writeFileSync(marker, JSON.stringify({ pid: process.ppid, at: Date.now(), phase: "restarting" }));
+    const source = hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, home);
+    const start = source.indexOf("class OmpOnlyBotsRuntime");
+    const fetch = vi.fn(async (_url: string) => ({ ok: true, json: async () => ({ saved: true }) }));
+    const Runtime = runInNewContext(`${source.slice(start, source.indexOf("\n}\n", start) + 3)}\nOmpOnlyBotsRuntime`, {
+      fs, path, process, fetch, AbortController, setTimeout, clearTimeout, DEFAULT_REQUEST_TIMEOUT_MS: 1_000, queryString: () => "",
+      readJson: (file: string) => JSON.parse(readFileSync(file, "utf8")),
+    });
+    const runtime = Object.assign(Object.create(Runtime.prototype), { home, daemonFile: path.join(state, "daemon.json") });
+    const sent = runtime.request("POST", "/v1/events", { body: {} });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(Date.now() - JSON.parse(readFileSync(path.join(state, "host-activity.json"), "utf8")).at).toBeLessThan(5_000);
+    daemon(2222);
+    rmSync(marker);
+    expect(await sent).toEqual({ saved: true });
+    expect(fetch.mock.calls[0]![0]).toContain(":2222/v1/events");
+    // An updater that died holds nothing back.
+    writeFileSync(marker, JSON.stringify({ pid: 2 ** 30, at: Date.now() }));
+    await runtime.request("POST", "/v1/events", { body: {} });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

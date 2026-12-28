@@ -17,6 +17,8 @@ const DAEMON_RESPAWN_MS = 30 * 60 * 1000;
 const DAEMON_SWITCH_RESPAWN_MS = 60 * 1000;
 const DAEMON_POLL_MS = 15 * 1000;
 const SWITCH_MAX_MS = 60 * 1000;
+/** Hosts stop some hooks after 15 seconds, so leave time for the hook's own work. */
+export const HOOK_SWITCH_WAIT_MS = 6_000;
 
 /** Scan identity-scoped state for global and workspace bindings, plus the
  * legacy unscoped files for turns started before upgrading. */
@@ -139,6 +141,16 @@ export const queueBlocksUpdate = (paths: RuntimePaths, now: number): boolean => 
 	} catch { return true; } // Unreadable queue or profile: defer the update and let the host start.
 };
 
+/** An unreadable record only means that nothing is known about earlier checks. */
+export const readReleaseUpdateState = (paths: RuntimePaths): any => {
+	const file = path.join(paths.state, "release-update.json");
+	try { return existsSync(file) ? readJson(file) ?? {} : {}; }
+	catch (error) {
+		if (error instanceof SyntaxError) return {};
+		throw error;
+	}
+};
+
 /** Cheap in-process gate for the daemon: no network, no child process. The
  * spawned updater repeats every check while holding the update lock.
  * "check" looks for and downloads a release, whatever the hosts are doing.
@@ -149,8 +161,7 @@ export const automaticUpdateDue = (paths: RuntimePaths, now = Date.now()): "chec
 		const policyFile = path.join(paths.config, "updates.json");
 		if (existsSync(policyFile) && readJson(policyFile).mode !== "auto") return null;
 		if (daemonRunsOrganizationalWorker(paths)) return null;
-		const stateFile = path.join(paths.state, "release-update.json");
-		const state = existsSync(stateFile) ? readJson(stateFile) : {};
+		const state = readReleaseUpdateState(paths);
 		if (["staged", "switching"].includes(state.status) && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
 		const wait = state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS;
 		return now - (state.checkedAtMs ?? 0) >= wait ? "check" : null;

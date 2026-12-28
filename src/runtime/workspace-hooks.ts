@@ -127,11 +127,18 @@ const hookFile = (binding: WorkspaceHookBinding): string =>
     ? path.join(binding.root, binding.host === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json")
     : path.join(binding.hostHome, binding.host === "codex" ? "hooks.json" : "settings.json");
 
-/** Every settings file and launcher that refreshing the workspace hooks may rewrite. */
+/** Every settings file and launcher that refreshing the workspace hooks may
+ * rewrite. Saved memory is left out: it is never rolled back. */
 export const workspaceHookFiles = (paths: RuntimePaths): string[] => {
   const policy = readWorkspaceHookPolicy(paths);
   if (!policy) return [];
+  let planned: string[] = [];
+  try {
+    planned = planWorkspaceHooks({ home: paths.home, scope: policy.scope, targets: [], refresh: true }).edits
+      .map(edit => edit.file).filter(file => !file.startsWith(paths.state + path.sep));
+  } catch { /* The refresh itself reports why it cannot run. */ }
   return [...new Set([
+    ...planned,
     policyFile(paths),
     ...hosts.flatMap(host => ["crosshead", "onlybots"].map(name => path.join(paths.bin, `${name}-${host}-hook`))),
     ...policy.bindings.flatMap(binding => [hookFile(binding), path.join(binding.hostHome, binding.host === "codex" ? "hooks.json" : "settings.json")]),

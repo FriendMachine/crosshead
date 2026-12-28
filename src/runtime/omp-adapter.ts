@@ -27,6 +27,7 @@ export const hardenOmpExtensionSource = (
 	archiveRecall = true,
 	currentRelease = true,
 	saveRequestOnce = currentRelease,
+	waitForUpdate = saveRequestOnce,
 ): string => {
 	const safeRuntimeHomeResolver = pinnedRuntimeHome
 		? `const resolveRuntimeHome = () => ${JSON.stringify(path.resolve(pinnedRuntimeHome))};`
@@ -192,6 +193,48 @@ export const hardenOmpExtensionSource = (
 				"  completeTurn({ turnId, packId, goal, summary, transcript, taskSucceeded }) {",
 			],
 			["          taskSucceeded: true,", "          taskSucceeded,"],
+		] as const : []),
+		...(waitForUpdate ? [
+			// Same order as ensureHookRuntime: record activity, then look for the marker
+			// that an automatic update holds while it replaces the daemon.
+			[
+				[
+					"timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {",
+					"    const state = this.daemonState();",
+				].join("\n"),
+				[
+					"timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {",
+					"    await this.waitForUpdate();",
+					"    const state = this.daemonState();",
+				].join("\n"),
+			],
+			[
+				"  async request(method, route, {",
+				[
+					"  async waitForUpdate() {",
+					'    const state = path.join(this.home, "state");',
+					"    try {",
+					'      const file = path.join(state, "host-activity.json");',
+					"      const staged = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;",
+					"      fs.writeFileSync(staged, JSON.stringify({ at: Date.now() }), { mode: 0o600 });",
+					"      fs.renameSync(staged, file);",
+					"    } catch {}",
+					"    const deadline = Date.now() + 10_000;",
+					"    while (Date.now() < deadline) {",
+					"      try {",
+					'        const { pid, at } = readJson(path.join(state, "release-switch.json"));',
+					"        if (!(pid > 1) || !(Date.now() - at < 60_000)) return;",
+					"        process.kill(pid, 0);",
+					"      } catch {",
+					"        return;",
+					"      }",
+					"      await new Promise((resolve) => setTimeout(resolve, 50));",
+					"    }",
+					"  }",
+					"",
+					"  async request(method, route, {",
+				].join("\n"),
+			],
 		] as const : []),
 	];
 	let hardened = source;
@@ -489,6 +532,7 @@ export const uninstallOmpProjectAdapter = async (
 	// Current source first, then the versions earlier releases installed.
 	const managedExtensions = [
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome),
+		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, true, true, false),
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, true, false),
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, true, false),
 		hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, runtimeHome, false, false),

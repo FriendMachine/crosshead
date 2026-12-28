@@ -1726,7 +1726,8 @@ export const inspectPublishedRuntimeRelease = async (home?: string): Promise<{ i
 export const reapplyManagedRuntimeRelease = async (
 	paths: RuntimePaths,
 	release: DownloadedRuntimeRelease,
-	specs: ManagedAdapterReinstallSpec[]
+	specs: ManagedAdapterReinstallSpec[],
+	step: <T>(install: () => Promise<T>, ownFiles: () => string[]) => Promise<T> = install => install()
 ): Promise<{
 	coreVersion: string;
 	adapters: Array<{ name: RuntimeAdapterName; version: string }>;
@@ -1738,6 +1739,7 @@ export const reapplyManagedRuntimeRelease = async (
 		throw new Error("Target release does not support installed Antigravity CLI hooks. Uninstall the adapter before downgrading.");
 	}
 	const workspacePolicy = readWorkspaceHookPolicy(paths);
+	const workspaceFiles = workspaceHookFiles(paths);
 	const workspaceModule = path.join(release.releaseRoot, "dist", "runtime", "workspace-hooks.js");
 	if (workspacePolicy && !existsSync(workspaceModule)) throw new Error("This release does not support the configured workspace hooks.");
 	const config = loadRuntimeConfig(paths);
@@ -1745,22 +1747,22 @@ export const reapplyManagedRuntimeRelease = async (
 		installRuntimeCore: typeof installRuntimeCore;
 		ONLYBOTS_RUNTIME_CORE_VERSION: string;
 	};
-	await nextRuntime.installRuntimeCore({
+	await step(() => nextRuntime.installRuntimeCore({
 		home: paths.home,
 		channel: config.channel,
 		writeWrappers: true,
 		cliScriptPath: release.cliScriptPath,
 		daemonScriptPath: release.daemonScriptPath,
-	});
+	}), () => []);
 
 	const adapters: Array<{ name: RuntimeAdapterName; version: string }> = [];
-	for (const spec of specs) {
+	const installAdapter = async (spec: ManagedAdapterReinstallSpec): Promise<void> => {
 		if (spec.name === "hermes" || spec.name === "opencode" || spec.name === "agy") {
 			const nextNative = require(path.join(release.releaseRoot, "dist", "runtime", "native-host-adapter.js")) as typeof import("./native-host-adapter");
 			const result = await nextNative.installNativeHostAdapter(spec.name, { home: paths.home, hostHome: spec.hostHome ?? undefined,
 				profileName: spec.profileName, hostBinary: spec.hostBinary });
 			adapters.push({ name: spec.name, version: result.adapter.version });
-			continue;
+			return;
 		}
 		if (spec.name === "codex") {
 			const nextCodex = require(release.codexAdapterModulePath) as {
@@ -1779,7 +1781,7 @@ export const reapplyManagedRuntimeRelease = async (
 				name: "codex",
 				version: result.adapter.version,
 			});
-			continue;
+			return;
 		}
 		if (spec.name === "claude-code") {
 			const nextClaude = require(release.claudeCodeAdapterModulePath) as {
@@ -1799,7 +1801,7 @@ export const reapplyManagedRuntimeRelease = async (
 				name: "claude-code",
 				version: result.adapter.version,
 			});
-			continue;
+			return;
 		}
 		const nextPi = require(release.piAdapterModulePath) as {
 			installPiAdapter: (options: Record<string, unknown>) => Promise<{ adapter: RuntimeAdapterRecord }>;
@@ -1812,11 +1814,12 @@ export const reapplyManagedRuntimeRelease = async (
 			name: "pi",
 			version: result.adapter.version,
 		});
-	}
+	};
+	for (const spec of specs) await step(() => installAdapter(spec), () => loadAdapterRecord(paths, spec.name)?.managedFiles ?? []);
 
 	if (workspacePolicy) {
 		const scoped = require(workspaceModule) as { refreshWorkspaceHooks: typeof refreshWorkspaceHooks };
-		await scoped.refreshWorkspaceHooks(paths.home);
+		await step(() => scoped.refreshWorkspaceHooks(paths.home), () => workspaceFiles);
 	}
 
 	return {
@@ -1924,18 +1927,18 @@ export const discardStagedRuntimeRelease = (home?: string): void =>
 	rmSync(stagedReleasesRoot(resolveRuntimePaths(home)), { recursive: true, force: true });
 
 /** Installs the staged release. The caller discards the staged copy once that
- * succeeded, so a switch that is called off is retried without a download. A
- * release that is already recorded as installed is applied again: an earlier
- * attempt was killed before it reached the adapters or the daemon. */
+ * succeeded, so a switch that is called off is retried without a download. With
+ * `resume`, an earlier attempt was killed part-way: launchers may already run the
+ * unpacked release, so it is applied again and not replaced. */
 export const applyStagedRuntimeRelease = async (
 	home: string | undefined,
-	options: { expectedReleaseId: string; beforeApply?: () => void; beforeRestart?: () => void }
+	options: { expectedReleaseId: string; resume?: boolean; beforeApply?: () => void; beforeRestart?: () => void }
 ): Promise<RuntimeReleaseUpdateResult> => {
 	assertReleaseId(options.expectedReleaseId);
 	const paths = ensureRuntimeHomeLayout(home);
-	if (inspectInstalledRuntimeRelease(paths).releaseId !== options.expectedReleaseId) {
+	const releaseRoot = path.join(paths.libRuntime, options.expectedReleaseId);
+	if (!options.resume || !existsSync(releaseRoot)) {
 		if (!stagedRuntimeReleaseExists(home, options.expectedReleaseId)) throw new Error("The staged release is missing");
-		const releaseRoot = path.join(paths.libRuntime, options.expectedReleaseId);
 		rmSync(releaseRoot, { recursive: true, force: true });
 		cpSync(path.join(stagedReleasesRoot(paths), options.expectedReleaseId), releaseRoot, { recursive: true, verbatimSymlinks: true });
 	}
@@ -1984,13 +1987,31 @@ const applyRuntimeRelease = async (
 		}
 		return { file, bytes: readFileSync(file), mode: stat.mode & 0o777 };
 	});
+	// Host and workspace settings belong to the user. Track what each install step
+	// wrote to its own files, so that a rollback never undoes an edit made meanwhile.
 	const readManaged = (file: string): Buffer | null => existsSync(file) ? readFileSync(file) : null;
-	let applied: Map<string, Buffer | null> | undefined;
+	const same = (a: Buffer | null, b: Buffer | null): boolean => a === null || b === null ? a === b : a.equals(b);
+	const policyFile = path.join(paths.config, "workspace-hooks.json");
+	const written = new Map<string, Buffer | null>(backup.filter(({ file }) => file === policyFile || !file.startsWith(paths.home + path.sep)).map(({ file, bytes }) => [file, bytes]));
+	const edited = new Set<string>();
+	const step = async <T>(install: () => Promise<T>, ownFiles: () => string[]): Promise<T> => {
+		const before = new Map([...written.keys()].map(file => [file, readManaged(file)]));
+		for (const [file, bytes] of before) if (!same(bytes, written.get(file)!)) edited.add(file);
+		try { return await install(); }
+		finally {
+			const own = new Set(ownFiles());
+			for (const [file, bytes] of before) {
+				const now = readManaged(file);
+				if (same(now, bytes)) continue;
+				if (own.has(file)) written.set(file, now);
+				else edited.add(file);
+			}
+		}
+	};
 	let priorDaemon = loadDaemonState(paths);
 	let restartAttempted = false;
 	try {
-		const reapplied = await reapplyManagedRuntimeRelease(paths, release, specs);
-		applied = new Map(backup.map(({ file }) => [file, readManaged(file)]));
+		const reapplied = await reapplyManagedRuntimeRelease(paths, release, specs, step);
 		// A daemon may have started or stopped since: decide on what runs now.
 		priorDaemon = loadDaemonState(paths);
 		const restart = options.restart !== false && priorDaemon.status === "running";
@@ -2009,11 +2030,7 @@ const applyRuntimeRelease = async (
 		};
 	} catch (error) {
 		for (const entry of backup) {
-			// Host settings belong to the user: keep an edit made since the install wrote them.
-			if (applied && !entry.file.startsWith(paths.home + path.sep)) {
-				const wrote = applied.get(entry.file) ?? null, current = readManaged(entry.file);
-				if (wrote === null || current === null ? wrote !== current : !wrote.equals(current)) continue;
-			}
+			if (written.has(entry.file) && (edited.has(entry.file) || !same(readManaged(entry.file), written.get(entry.file)!))) continue;
 			if (entry.bytes === null) rmSync(entry.file, { force: true });
 			else {
 				writeManagedFile(entry.file, entry.bytes, path.dirname(entry.file));
