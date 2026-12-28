@@ -5,6 +5,13 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 // Runs the built client: real releases, daemon and hooks in a temporary home. Only the network and the clock are faked.
+// TODO: Not covered yet:
+// - A real older release. Both releases here share one build, so an incompatible change to saved state would pass.
+// - The daemon's own timer starting an update in real time.
+// - Going back when an adapter cannot be installed in either release (only mocked in runtime-auto-update.test.ts).
+// - A failed update after the user turned a host plugin off, or while an operator starts the organizational worker.
+// - A stale "running" daemon record after a reboot, and CROSSHEAD_HOOK_AUTOSTART=0 during a restart.
+// - OMP giving up after 10 seconds, and older OMP extensions counting as activity.
 const repo = path.resolve(__dirname, "../..");
 const current = `0.8.1-${"a".repeat(12)}`;
 const next = `0.8.2-${"b".repeat(12)}`;

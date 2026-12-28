@@ -2010,6 +2010,10 @@ const applyRuntimeRelease = async (
 				if (same(now, bytes)) continue;
 				// A step that undoes its own failure left nothing here: this is an edit,
 				// and may be the reason why it failed.
+				// TODO: Let the Claude Code and Codex installers report settings writes as they
+				// happen. The adapter record names its files only at the end. If the user turned
+				// the plugin off and a later write in this step fails, the new hook entries look
+				// like the user's edit and stay behind after the rollback.
 				if ((installed || !undoesItself) && own.has(file)) written.set(file, now);
 				else edited.add(file);
 			}
@@ -2045,6 +2049,10 @@ const applyRuntimeRelease = async (
 	} catch (error) {
 		let restoreError: unknown;
 		for (const entry of backup) try {
+			// TODO: Restore permissions here too. Writing a settings file sets it to 0600, even
+			// when its contents do not change, so a 0644 file in a shared checkout can end up
+			// readable by its owner only. Track the mode that each step set, as `written` does
+			// for contents, and never let a read-only folder keep the daemon from coming back.
 			if (same(readManaged(entry.file), entry.bytes)) continue;
 			if (written.has(entry.file) && (edited.has(entry.file) || !same(readManaged(entry.file), written.get(entry.file)!))) continue;
 			if (entry.bytes === null) rmSync(entry.file, { force: true });

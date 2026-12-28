@@ -72,6 +72,9 @@ const installNativeHost = async (name: NativeHost, options: NativeHostInstallOpt
   for (const file of transactionFiles) assertManagedFilePath(file, files.includes(file) ? config.hostHome : paths.home);
   const backups = transactionFiles.map(file => existsSync(file) ? readFileSync(file, "utf8") : null);
   try {
+    // TODO: Run OpenCode and Hermes hooks through a stable launcher in bin/, like Claude
+    // Code and Codex. These paths name one release, so an open session keeps running the
+    // hook code that it started with until it is restarted, however many updates follow.
     const source = agyFile ? renderAgySettings(config, nativeHostOwner(config), true)
       : name === "hermes" ? `# ${owner}\n` + renderHermesPlugin(config, process.execPath, path.join(__dirname, "native-host-hook.js"))
       : `// ${owner}\nimport { createRequire } from 'node:module';\nconst { createOpenCodePlugin } = createRequire(import.meta.url)(${JSON.stringify(path.join(__dirname, "opencode-plugin.js"))});\nexport const CrossheadPlugin = (input) => createOpenCodePlugin(input, ${JSON.stringify(config)});\n`;
@@ -87,6 +90,8 @@ const installNativeHost = async (name: NativeHost, options: NativeHostInstallOpt
     }
     return { adapter, config, managedFiles: adapter.managedFiles };
   } catch (error) {
+    // TODO: Keep edits made during activation, which can take 30 seconds. This restores the
+    // plugin files whatever they contain now; applyRuntimeRelease shows how to track writes.
     transactionFiles.forEach((file, index) => {
       if (backups[index] === null) rmSync(file, { force: true });
       else if (!existsSync(file) || readFileSync(file, "utf8") !== backups[index]) writeManagedFile(file, backups[index]!, files.includes(file) ? config.hostHome : paths.home);

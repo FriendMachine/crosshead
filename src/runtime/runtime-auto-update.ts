@@ -97,6 +97,11 @@ export const withRuntimeUpdateLock = async <T>(home: string | undefined, action:
 		return expired(file);
 	};
 	// Move it aside and look again: the file may have changed hands since.
+	// TODO: Close the remaining race. If a live lock was moved, another waiter can claim
+	// the free path before it is linked back, and two updaters then run at once. It takes
+	// a crashed owner and several waiters within about a millisecond. A lock owned by the
+	// kernel would fix it, but the macOS one (daemon-kernel-lock.ts) uses a fixed port, and
+	// a port that is already taken would then block launching a host.
 	const removeIf = (file: string, abandoned: (file: string) => boolean): void => {
 		if (!abandoned(file)) return;
 		const moved = `${claim}.abandoned`;

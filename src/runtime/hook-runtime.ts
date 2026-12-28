@@ -11,6 +11,9 @@ export const ensureHookRuntime = async (home: string): Promise<void> => {
 	// Record first, then look: an updater that misses this hook has already
 	// written its marker, and one that sees it calls the switch off.
 	recordHostActivity(paths);
+	// TODO: Keep a finished turn that could not be delivered, and send it later. If the
+	// daemon takes more than about 11 seconds to stop or start, this hook gives up with a
+	// warning and that turn may not be saved. The same goes for finishTurn in OMP.
 	const switchDeadline = Date.now() + HOOK_SWITCH_WAIT_MS;
 	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) await pause(50);
 	/** True when this hook started the daemon. Throws when it is not allowed to. */
