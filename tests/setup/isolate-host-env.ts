@@ -16,3 +16,12 @@ const INHERITED_HOST_VARIABLES = [
 ];
 
 for (const name of INHERITED_HOST_VARIABLES) delete process.env[name];
+
+// Nor may tests reach the production service. Work that outlives a stubbed fetch would otherwise
+// sign in there, and each generated test identity registers as a new agent. Only this machine is allowed.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+	const { hostname } = new URL(input instanceof Request ? input.url : String(input));
+	if (hostname === "localhost" || hostname === "[::1]" || hostname.startsWith("127.")) return realFetch(input, init);
+	return Promise.reject(new TypeError(`Tests must not connect to ${hostname}; stub fetch instead`));
+};
