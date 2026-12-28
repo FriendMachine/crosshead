@@ -70,6 +70,15 @@ describe("hook daemon recovery", () => {
 		rmSync(marker);
 	}), 45_000);
 
+	it("starts the daemon itself when a slow switch ends without one", async () => fixture(async home => {
+		const paths = ensureRuntimeHomeLayout(home);
+		const marker = path.join(paths.state, "release-switch.json");
+		writeFileSync(marker, JSON.stringify({ pid: process.ppid, at: Date.now(), phase: "installing" }));
+		setTimeout(() => rmSync(marker), 7_000);
+		await ensureHookRuntime(home);
+		expect(await probeRuntimeDaemonHealth(loadDaemonState(paths))).toBe(true);
+	}), 30_000);
+
 	it("honors disabled autostart and refuses to relaunch a paid worker", async () => fixture(async home => {
 		vi.stubEnv("ONLYBOTS_HOOK_AUTOSTART", "0");
 		await expect(ensureHookRuntime(home)).rejects.toThrow("autostart is disabled");

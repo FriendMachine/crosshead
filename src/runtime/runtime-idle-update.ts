@@ -162,7 +162,7 @@ export const automaticUpdateDue = (paths: RuntimePaths, now = Date.now()): "chec
 		if (existsSync(policyFile) && readJson(policyFile).mode !== "auto") return null;
 		if (daemonRunsOrganizationalWorker(paths)) return null;
 		const state = readReleaseUpdateState(paths);
-		if (["staged", "switching"].includes(state.status) && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
+		if (["staged", "switching"].includes(state.status) && now >= (state.retryAtMs ?? 0) && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
 		const wait = state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS;
 		return now - (state.checkedAtMs ?? 0) >= wait ? "check" : null;
 	} catch { return null; } // Unreadable policy or state: leave it to an explicit command.

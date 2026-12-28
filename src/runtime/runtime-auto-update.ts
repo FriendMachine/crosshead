@@ -4,7 +4,7 @@ import path from "path";
 import { execFileSync } from "child_process";
 import { ensureRuntimeHomeLayout, writeJsonFile, sanitizeLogValue, writeRuntimeLog } from "./runtime-persistence";
 import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, HOOK_SWITCH_WAIT_MS, daemonRunsOrganizationalWorker, endReleaseSwitch, holdReleaseSwitch, hostHooksRunning, hostsQuiet, queueBlocksUpdate, readReleaseUpdateState } from "./runtime-idle-update";
-import { adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, discardStagedRuntimeRelease, downloadManagedRuntimeRelease, inspectInstalledRuntimeRelease, inspectPublishedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } from "./local-runtime";
+import { type InterruptedUpdate, adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, discardStagedRuntimeRelease, downloadManagedRuntimeRelease, inspectInstalledRuntimeRelease, inspectPublishedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } from "./local-runtime";
 import { daemonOwnerIsLive, readDaemonOwnershipState } from "./daemon-ownership";
 import { verifyGitHubReleaseAttestation } from "./release-attestation";
 import semver from "semver";
@@ -24,7 +24,8 @@ export const runtimeUpdatePolicy = (home?: string, mode?: string): RuntimeUpdate
 		const normalized = mode === "pinned" ? "manual" : mode;
 		const releaseId = normalized === "manual" ? inspectInstalledRuntimeRelease(paths).releaseId : null;
 		writeJsonFile(file, { mode: normalized, releaseId });
-		if (normalized === "auto") rmSync(path.join(paths.state, "release-update.json"), { force: true });
+		// Check again now, but never forget an install that still has to be finished.
+		if (normalized === "auto" && readReleaseUpdateState(paths).status !== "switching") rmSync(path.join(paths.state, "release-update.json"), { force: true });
 	}
 	if (!existsSync(file)) return { mode: "auto", releaseId: null };
 	const policy = read(file);
@@ -126,7 +127,10 @@ export const withRuntimeUpdateLock = async <T>(home: string | undefined, action:
 		} finally { rmSync(claim, { force: true }); }
 	}
 	try { return await action(); }
-	finally { rmSync(lock, { force: true }); }
+	finally {
+		// If this lock was ever taken over, leave the new owner's alone.
+		try { if (read(lock).pid === process.pid) rmSync(lock); } catch { /* Already gone. */ }
+	}
 };
 
 type IdleUpdateDeps = {
@@ -229,6 +233,11 @@ const stageWhenDue = async (paths: Paths, deps: IdleUpdateDeps, timeoutMs: numbe
 	} catch (error) { return record(() => failed(paths, error, deps.now())); }
 }, deps.alive, "release-stage.lock");
 
+const runningDaemon = (paths: Paths): InterruptedUpdate["daemon"] => {
+	const state = readDaemonOwnershipState(paths);
+	return { running: daemonOwnerIsLive(state), port: state?.port ?? null };
+};
+
 /** Switches to the downloaded release in a quiet moment. Call while holding
  * the update lock. A switch that is called off is retried at the next one. */
 const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdateDeps): Promise<string> => {
@@ -237,28 +246,31 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 	if (state.status !== "staged" && state.status !== "switching") return "";
 	const installed = inspectInstalledRuntimeRelease(paths).releaseId;
 	// Killed after recording the release as installed, but before finishing.
-	const interrupted = state.status === "switching" && state.available === installed;
-	if (!installed || (!interrupted && !isNewer(state.available, installed))) {
+	const recorded = state.status === "switching" && state.available === installed;
+	if (!installed || (!recorded && !isNewer(state.available, installed))) {
 		// An operator installed this release, or a newer one, in the meantime.
 		discardStagedRuntimeRelease(paths.home);
 		rmSync(updateStateFile(paths), { force: true });
 		return "";
 	}
 	const busy = (): boolean => queueBlocksUpdate(paths, deps.now()) || !hostsQuiet(paths, deps.now()) || deps.hooksRunning(excludePid);
-	const previous = state.status === "switching" && typeof state.installed === "string" ? state.installed : installed;
+	if (deps.now() < (state.retryAtMs ?? 0)) return "";
+	const interrupted: InterruptedUpdate | undefined = state.status === "switching" && typeof state.installed === "string"
+		? { releaseId: state.installed, daemon: { running: state.daemon?.running === true, port: state.daemon?.port ?? null } } : undefined;
+	const previous = interrupted?.releaseId ?? installed;
 	const version = state.available.match(RELEASE_ID)![1];
 	if (busy()) return "";
 	let heldAt = 0;
 	try {
 		const updated = await deps.update(paths.home, {
 			expectedReleaseId: state.available,
-			resume: state.status === "switching",
+			interrupted,
 			// Hold new hooks back first, then look for any that got in before that.
 			beforeApply: () => {
 				heldAt = Date.now();
 				holdReleaseSwitch(paths, "installing");
 				if (busy()) throw new HostBecameActive();
-				writeJsonFile(updateStateFile(paths), { ...state, installed: previous, status: "switching" });
+				writeJsonFile(updateStateFile(paths), { ...state, installed: previous, daemon: interrupted?.daemon ?? runningDaemon(paths), status: "switching" });
 			},
 			beforeRestart: () => {
 				holdReleaseSwitch(paths, "restarting");
@@ -279,9 +291,16 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 		}
 		// The rollback of a resumed install only reaches the half-installed files
 		// it found. The release from before the interruption is still unpacked.
-		if (state.status === "switching" && previous !== state.available) {
-			try { await deps.restore(paths.home, previous); }
-			catch (restoreError) { writeRuntimeLog(paths, "update.restore_failed", { release: previous, error: sanitizeLogValue(String(restoreError)) }); }
+		// Leave its daemon alone if it runs, and start it if the interruption stopped it.
+		if (interrupted) {
+			try {
+				await deps.restore(paths.home, previous, { restart: false, interrupted, beforeRestart: () => holdReleaseSwitch(paths, "restarting") });
+			} catch (restoreError) {
+				const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));
+				writeJsonFile(updateStateFile(paths), { ...state, error: message, retryAtMs: deps.now() + AUTO_UPDATE_FAILED_RETRY_MS });
+				writeRuntimeLog(paths, "update.restore_failed", { release: previous, error: sanitizeLogValue(String(restoreError)) });
+				return `Crosshead could not finish an interrupted update: ${message}. It will try again; check with crosshead doctor.`;
+			}
 		}
 		return failed(paths, error, deps.now());
 	} finally { endReleaseSwitch(paths); }

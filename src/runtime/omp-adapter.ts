@@ -251,6 +251,14 @@ export const hardenOmpExtensionSource = (
 			throw new Error("OMP extension template changed before the turn lifecycle was applied");
 		}
 		hardened = hardened.slice(0, start) + OMP_TURN_LIFECYCLE_SOURCE + hardened.slice(end);
+		if (waitForUpdate) {
+			const failure = '      trace("runtime.completeTurn.error", {';
+			if (!hardened.includes(failure)) throw new Error("OMP turn lifecycle changed before its failure warning was applied");
+			hardened = hardened.replace(failure, `      try {
+        ctx.ui.notify("Crosshead could not save this turn. Run crosshead doctor to diagnose.", "warning");
+      } catch {}
+${failure}`);
+		}
 	}
 	return hardened;
 };

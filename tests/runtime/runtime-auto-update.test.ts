@@ -27,7 +27,7 @@ const setup = () => {
 		download: vi.fn(async (_home?: string, _options?: any) => {}),
 		stage: vi.fn(),
 		staged: vi.fn(() => true),
-		restore: vi.fn(async () => ({}) as any),
+		restore: vi.fn(async (_home?: string, _release?: string, _options?: any) => ({}) as any),
 		alive: (pid: number) => pid === 2001,
 		hooksRunning: vi.fn(() => true),
 		now: () => Date.now(),
@@ -205,7 +205,7 @@ describe("published runtime automatic updates", () => {
 		expect(deps.download).toHaveBeenCalledExactlyOnceWith(home, { trustedSha256: newDigest, timeoutMs: 45_000, expectedReleaseId: newRelease });
 		expect(deps.verify.mock.invocationCallOrder[0]).toBeLessThan(deps.download.mock.invocationCallOrder[0]!);
 		expect(deps.update).toHaveBeenCalledExactlyOnceWith(home, {
-			expectedReleaseId: newRelease, resume: false, beforeApply: expect.any(Function), beforeRestart: expect.any(Function),
+			expectedReleaseId: newRelease, interrupted: undefined, beforeApply: expect.any(Function), beforeRestart: expect.any(Function),
 		});
 		deps.hooksRunning.mockReturnValue(true);
 		expect(deps.update.mock.calls[0]![1].beforeApply).toThrow();
@@ -346,6 +346,27 @@ describe("published runtime automatic updates", () => {
 		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
 		expect(deps.inspect).not.toHaveBeenCalled();
 		expect(updateState(p)).toMatchObject({ status: "updated", installed: oldRelease, previous: state.installed });
+	});
+	it("keeps an interrupted install on record until it is finished or undone, and retries it later", async () => {
+		const { home, p, deps } = autoSetup();
+		const previous = "0.5.0-alpha.12-cccccccccccc";
+		const daemon = { running: true, port: 4321 };
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: 0, installed: previous, available: oldRelease, sha256: "a".repeat(64), daemon, status: "switching" });
+		deps.update.mockRejectedValue(new Error("Hermes is missing"));
+		deps.restore.mockRejectedValueOnce(new Error("Hermes is missing"));
+		const base = Date.now();
+		deps.now = () => base;
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("could not finish an interrupted update");
+		runtimeUpdatePolicy(home, "auto");
+		expect(updateState(p)).toMatchObject({ status: "switching", installed: previous, daemon });
+		expect(automaticUpdateDue(p, base + AUTO_UPDATE_FAILED_RETRY_MS - 1)).not.toBe("switch");
+		expect(automaticUpdateDue(p, base + AUTO_UPDATE_FAILED_RETRY_MS)).toBe("switch");
+		expect(await maintainRuntimeWhenIdle(home, deps)).toBe("");
+		expect(deps.update).toHaveBeenCalledOnce();
+		deps.now = () => base + AUTO_UPDATE_FAILED_RETRY_MS;
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatic update failed");
+		expect(deps.restore).toHaveBeenLastCalledWith(home, previous, expect.objectContaining({ restart: false, interrupted: { releaseId: previous, daemon } }));
+		expect(updateState(p).status).toBe("failed");
 	});
 	it("never replaces the staged release while another process installs it", async () => {
 		const { home, p, deps } = autoSetup();

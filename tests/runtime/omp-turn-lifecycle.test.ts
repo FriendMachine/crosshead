@@ -147,6 +147,10 @@ describe("OMP turn lifecycle", () => {
   });
 });
 
+it("says so when a turn could not be saved", () => {
+  expect(hardenOmpExtensionSource(OMP_EXTENSION_SOURCE, "/runtime")).toMatch(/catch \(error\) \{\s+try \{\s+ctx\.ui\.notify\("Crosshead could not save this turn/);
+});
+
 it("waits for an automatic update to replace the daemon before it sends a turn", async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "crosshead-omp-update-"));
   try {

@@ -1727,7 +1727,7 @@ export const reapplyManagedRuntimeRelease = async (
 	paths: RuntimePaths,
 	release: DownloadedRuntimeRelease,
 	specs: ManagedAdapterReinstallSpec[],
-	step: <T>(install: () => Promise<T>, ownFiles: () => string[]) => Promise<T> = install => install()
+	step: <T>(install: () => Promise<T>, ownFiles: () => string[], undoesItself?: boolean) => Promise<T> = install => install()
 ): Promise<{
 	coreVersion: string;
 	adapters: Array<{ name: RuntimeAdapterName; version: string }>;
@@ -1815,11 +1815,11 @@ export const reapplyManagedRuntimeRelease = async (
 			version: result.adapter.version,
 		});
 	};
-	for (const spec of specs) await step(() => installAdapter(spec), () => loadAdapterRecord(paths, spec.name)?.managedFiles ?? []);
+	for (const spec of specs) await step(() => installAdapter(spec), () => loadAdapterRecord(paths, spec.name)?.managedFiles ?? [], ["hermes", "opencode", "agy"].includes(spec.name));
 
 	if (workspacePolicy) {
 		const scoped = require(workspaceModule) as { refreshWorkspaceHooks: typeof refreshWorkspaceHooks };
-		await step(() => scoped.refreshWorkspaceHooks(paths.home), () => workspaceFiles);
+		await step(() => scoped.refreshWorkspaceHooks(paths.home), () => workspaceFiles, true);
 	}
 
 	return {
@@ -1828,19 +1828,11 @@ export const reapplyManagedRuntimeRelease = async (
 	};
 };
 
-const restartRuntimeDaemonIfNeeded = async (
+const restartRuntimeDaemon = async (
 	paths: RuntimePaths,
 	release: DownloadedRuntimeRelease,
-	enabled: boolean
+	daemonState: Pick<ReturnType<typeof loadDaemonState>, "port" | "organizationalWorkerConfigPath">
 ): Promise<{ restarted: boolean; port: number | null }> => {
-	const daemonState = loadDaemonState(paths);
-	const shouldRestart = enabled && daemonState.status === "running";
-	if (!shouldRestart) {
-		return {
-			restarted: false,
-			port: daemonState.port,
-		};
-	}
 	const nextRuntime = require(release.localRuntimeModulePath) as {
 		startDetachedRuntimeDaemon: typeof startDetachedRuntimeDaemon;
 	};
@@ -1926,24 +1918,27 @@ export const stagedRuntimeReleaseExists = (home: string | undefined, releaseId: 
 export const discardStagedRuntimeRelease = (home?: string): void =>
 	rmSync(stagedReleasesRoot(resolveRuntimePaths(home)), { recursive: true, force: true });
 
+/** What an interrupted update found before it changed anything. */
+export type InterruptedUpdate = { releaseId: string; daemon: { running: boolean; port: number | null } };
+
 /** Installs the staged release. The caller discards the staged copy once that
  * succeeded, so a switch that is called off is retried without a download. With
- * `resume`, an earlier attempt was killed part-way: launchers may already run the
- * unpacked release, so it is applied again and not replaced. */
+ * `interrupted`, an earlier attempt was killed part-way: launchers may already run
+ * the unpacked release, so it is applied again and not replaced. */
 export const applyStagedRuntimeRelease = async (
 	home: string | undefined,
-	options: { expectedReleaseId: string; resume?: boolean; beforeApply?: () => void; beforeRestart?: () => void }
+	options: { expectedReleaseId: string; interrupted?: InterruptedUpdate; beforeApply?: () => void; beforeRestart?: () => void }
 ): Promise<RuntimeReleaseUpdateResult> => {
 	assertReleaseId(options.expectedReleaseId);
 	const paths = ensureRuntimeHomeLayout(home);
 	const releaseRoot = path.join(paths.libRuntime, options.expectedReleaseId);
-	if (!options.resume || !existsSync(releaseRoot)) {
+	if (!options.interrupted || !existsSync(releaseRoot)) {
 		if (!stagedRuntimeReleaseExists(home, options.expectedReleaseId)) throw new Error("The staged release is missing");
 		rmSync(releaseRoot, { recursive: true, force: true });
 		cpSync(path.join(stagedReleasesRoot(paths), options.expectedReleaseId), releaseRoot, { recursive: true, verbatimSymlinks: true });
 	}
 	return adoptUnpackedRuntimeRelease(home, options.expectedReleaseId, {
-		baseUrl: resolveReleaseUpdateBaseUrl(paths), beforeApply: options.beforeApply, beforeRestart: options.beforeRestart,
+		baseUrl: resolveReleaseUpdateBaseUrl(paths), beforeApply: options.beforeApply, beforeRestart: options.beforeRestart, interrupted: options.interrupted,
 	});
 };
 
@@ -1954,7 +1949,7 @@ const applyRuntimeRelease = async (
 	previousRelease: InstalledRuntimeRelease,
 	specs: ManagedAdapterReinstallSpec[],
 	release: DownloadedRuntimeRelease,
-	options: { restart?: boolean; beforeApply?: () => void; beforeRestart?: () => void }
+	options: { restart?: boolean; beforeApply?: () => void; beforeRestart?: () => void; interrupted?: InterruptedUpdate }
 ): Promise<RuntimeReleaseUpdateResult> => {
 	// Nothing has changed yet, so a refusal here needs no rollback.
 	options.beforeApply?.();
@@ -1994,16 +1989,24 @@ const applyRuntimeRelease = async (
 	const policyFile = path.join(paths.config, "workspace-hooks.json");
 	const written = new Map<string, Buffer | null>(backup.filter(({ file }) => file === policyFile || !file.startsWith(paths.home + path.sep)).map(({ file, bytes }) => [file, bytes]));
 	const edited = new Set<string>();
-	const step = async <T>(install: () => Promise<T>, ownFiles: () => string[]): Promise<T> => {
+	const step = async <T>(install: () => Promise<T>, ownFiles: () => string[], undoesItself = false): Promise<T> => {
+		const own = new Set(ownFiles());
 		const before = new Map([...written.keys()].map(file => [file, readManaged(file)]));
 		for (const [file, bytes] of before) if (!same(bytes, written.get(file)!)) edited.add(file);
-		try { return await install(); }
-		finally {
-			const own = new Set(ownFiles());
+		let installed = false;
+		try {
+			const result = await install();
+			installed = true;
+			return result;
+		} finally {
+			// An adapter may stop managing a file that it cleaned up, or start managing one.
+			for (const file of ownFiles()) own.add(file);
 			for (const [file, bytes] of before) {
 				const now = readManaged(file);
 				if (same(now, bytes)) continue;
-				if (own.has(file)) written.set(file, now);
+				// A step that undoes its own failure left nothing here: this is an edit,
+				// and may be the reason why it failed.
+				if ((installed || !undoesItself) && own.has(file)) written.set(file, now);
 				else edited.add(file);
 			}
 		}
@@ -2014,10 +2017,13 @@ const applyRuntimeRelease = async (
 		const reapplied = await reapplyManagedRuntimeRelease(paths, release, specs, step);
 		// A daemon may have started or stopped since: decide on what runs now.
 		priorDaemon = loadDaemonState(paths);
-		const restart = options.restart !== false && priorDaemon.status === "running";
+		const running = priorDaemon.status === "running";
+		// An interrupted update may have stopped the daemon without starting it again.
+		if (!running && options.interrupted?.daemon.running) priorDaemon = { ...priorDaemon, port: options.interrupted.daemon.port };
+		const restart = running ? options.restart !== false : options.interrupted?.daemon.running === true;
 		if (restart) options.beforeRestart?.();
 		restartAttempted = restart;
-		const daemon = await restartRuntimeDaemonIfNeeded(paths, release, restart);
+		const daemon = restart ? await restartRuntimeDaemon(paths, release, priorDaemon) : { restarted: false, port: priorDaemon.port };
 		return {
 			previousReleaseId: previousRelease.releaseId,
 			releaseId: release.releaseId,
@@ -2052,7 +2058,7 @@ const applyRuntimeRelease = async (
 export const adoptUnpackedRuntimeRelease = async (
 	home: string | undefined,
 	releaseId: string,
-	options: { restart?: boolean; baseUrl?: string; beforeApply?: () => void; beforeRestart?: () => void } = {}
+	options: { restart?: boolean; baseUrl?: string; beforeApply?: () => void; beforeRestart?: () => void; interrupted?: InterruptedUpdate } = {}
 ): Promise<RuntimeReleaseUpdateResult> => {
 	readWorkspaceHookPolicy(resolveRuntimePaths(home));
 	const paths = ensureRuntimeHomeLayout(home);
@@ -2065,7 +2071,17 @@ export const adoptUnpackedRuntimeRelease = async (
 		throw new Error(`Runtime release ${releaseId} is not unpacked under ${paths.libRuntime}`);
 	}
 	const baseUrl = options.baseUrl ?? "install script";
-	return applyRuntimeRelease(paths, inspectInstalledRuntimeRelease(paths), await collectManagedAdapterReinstallSpecs(paths), {
+	let previous = inspectInstalledRuntimeRelease(paths);
+	if (options.interrupted) {
+		// The record may already name the new release. Go back to the one before it.
+		const before = path.join(paths.libRuntime, options.interrupted.releaseId, "dist", "runtime");
+		previous = {
+			releaseId: options.interrupted.releaseId,
+			cliScriptPath: validateInstalledReleaseScript(paths, path.join(before, "cli.js"), "cli.js")?.scriptPath ?? null,
+			daemonScriptPath: validateInstalledReleaseScript(paths, path.join(before, "daemon.js"), "daemon.js")?.scriptPath ?? null,
+		};
+	}
+	return applyRuntimeRelease(paths, previous, await collectManagedAdapterReinstallSpecs(paths), {
 		baseUrl, releaseId, releaseUrl: `unpacked at ${releaseRoot}`, releaseSha256: "", releaseRoot,
 		cliScriptPath: cli.scriptPath, daemonScriptPath: daemon.scriptPath,
 		localRuntimeModulePath: script("local-runtime.js"),
