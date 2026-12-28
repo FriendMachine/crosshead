@@ -2024,7 +2024,8 @@ const applyRuntimeRelease = async (
 		// After an interruption the record can be stale, or name the other release.
 		const running = priorDaemon.status === "running" && (!options.interrupted || daemonOwnerIsLive(priorDaemon));
 		const runs = running && options.interrupted ? (await readRuntimeDaemonHealth(priorDaemon))?.daemonScriptPath : undefined;
-		const otherRelease = runs !== undefined && path.resolve(runs) !== path.resolve(release.daemonScriptPath);
+		// One that does not say which release it is gets replaced as well.
+		const otherRelease = Boolean(options.interrupted) && (runs === undefined || path.resolve(runs) !== path.resolve(release.daemonScriptPath));
 		// An interrupted update may have stopped the daemon without starting it again.
 		if (!running && options.interrupted?.daemon.running) priorDaemon = { ...priorDaemon, port: options.interrupted.daemon.port };
 		const restart = running ? options.restart !== false || otherRelease : options.interrupted?.daemon.running === true;
@@ -2042,14 +2043,16 @@ const applyRuntimeRelease = async (
 			daemonPort: daemon.port,
 		};
 	} catch (error) {
-		for (const entry of backup) {
+		let restoreError: unknown;
+		for (const entry of backup) try {
+			if (same(readManaged(entry.file), entry.bytes)) continue;
 			if (written.has(entry.file) && (edited.has(entry.file) || !same(readManaged(entry.file), written.get(entry.file)!))) continue;
 			if (entry.bytes === null) rmSync(entry.file, { force: true });
 			else {
 				writeManagedFile(entry.file, entry.bytes, path.dirname(entry.file));
 				chmodSync(entry.file, entry.mode);
 			}
-		}
+		} catch (failure) { restoreError ??= failure; } // The other files and the daemon still have to come back.
 		// An operator may have started the organizational worker meanwhile. Leave it alone.
 		const operatorsWorker = !priorDaemon.organizationalWorkerConfigPath && Boolean(loadDaemonState(paths).organizationalWorkerConfigPath);
 		if (restartAttempted && previousRelease.daemonScriptPath && !operatorsWorker) {
@@ -2057,6 +2060,7 @@ const applyRuntimeRelease = async (
 			await startDetachedRuntimeDaemon({ home: paths.home, daemonScriptPath: previousRelease.daemonScriptPath, port: priorDaemon.port ?? undefined,
 				organizationalWorkerConfigPath: priorDaemon.organizationalWorkerConfigPath ?? undefined });
 		}
+		if (restoreError) throw new Error(`${error instanceof Error ? error.message : String(error)}; some files could not be restored: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`);
 		throw error;
 	}
 };

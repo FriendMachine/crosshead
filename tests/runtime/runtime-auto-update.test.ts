@@ -368,6 +368,20 @@ describe("published runtime automatic updates", () => {
 		expect(deps.restore).toHaveBeenLastCalledWith(home, previous, expect.objectContaining({ restart: false, interrupted: { releaseId: previous, daemon } }));
 		expect(updateState(p).status).toBe("failed");
 	});
+	it("does not restart a daemon in use while going back to the previous release", async () => {
+		const { home, p, deps } = autoSetup();
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: 0, installed: "0.5.0-alpha.12-cccccccccccc", available: oldRelease, sha256: "a".repeat(64), daemon: { running: true, port: 1 }, status: "switching" });
+		writeJsonFile(path.join(p.state, "daemon.json"), { status: "running", port: 1, pid: process.pid, controlToken: "t" });
+		const clock = vi.spyOn(Date, "now");
+		try {
+			deps.update.mockImplementation(async (_home, options) => { options.beforeApply(); clock.mockReturnValue(Date.now() + 7_000); recordHostActivity(p, Date.now()); throw new Error("adapter"); });
+			const restarted = vi.fn();
+			deps.restore.mockImplementation(async (_home, _release, options) => { options.beforeRestart(); restarted(); return {} as any; });
+			expect(await maintainRuntimeWhenIdle(home, deps)).toContain("could not finish an interrupted update");
+			expect(restarted).not.toHaveBeenCalled();
+			expect(updateState(p).status).toBe("switching");
+		} finally { clock.mockRestore(); }
+	});
 	it("never replaces the staged release while another process installs it", async () => {
 		const { home, p, deps } = autoSetup();
 		deps.hooksRunning.mockReturnValue(true);

@@ -261,6 +261,10 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 	const version = state.available.match(RELEASE_ID)![1];
 	if (busy()) return "";
 	let heldAt = 0;
+	const assertStillQuiet = (): void => {
+		const slow = Date.now() - heldAt > HOOKS_STILL_WAITING_MS;
+		if (slow ? busy() : queueBlocksUpdate(paths, deps.now())) throw new HostBecameActive("A host became active");
+	};
 	try {
 		const updated = await deps.update(paths.home, {
 			expectedReleaseId: state.available,
@@ -274,8 +278,7 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 			},
 			beforeRestart: () => {
 				holdReleaseSwitch(paths, "restarting");
-				const slow = Date.now() - heldAt > HOOKS_STILL_WAITING_MS;
-				if (slow ? busy() : queueBlocksUpdate(paths, deps.now())) throw new HostBecameActive();
+				assertStillQuiet();
 				if (daemonRunsOrganizationalWorker(paths)) throw new HostBecameActive();
 			},
 		});
@@ -297,6 +300,7 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 				await deps.restore(paths.home, previous, { restart: false, interrupted, beforeRestart: () => {
 					if (daemonRunsOrganizationalWorker(paths)) throw new Error("The organizational worker needs an explicit operator restart");
 					holdReleaseSwitch(paths, "restarting");
+					if (runningDaemon(paths).running) assertStillQuiet();
 				} });
 			} catch (restoreError) {
 				const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));

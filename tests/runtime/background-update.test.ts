@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -168,6 +168,20 @@ it.each([
 	expect(command(daemon().pid)).toContain(expected);
 	expect(daemon().port).toBe(before.port);
 	expect(await hook("UserPromptSubmit", "after", { prompt: "Is anything saved?" })).toMatchObject({ code: 0, stderr: "" });
+}, 60_000);
+
+it("brings the daemon back when a settings folder is read-only", async () => {
+	const { adoptUnpackedRuntimeRelease } = await import("../../src/runtime/local-runtime");
+	cli("quickstart", "--scope", "project", "--adapter", "claude-code", "--api-base", "http://127.0.0.1:0", "--profile", "local", "--workspace-root", project);
+	const release = path.join(home, "lib", "runtime", next);
+	unpack(release, "0.8.2");
+	writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+	const settings = path.join(project, ".claude");
+	chmodSync(settings, 0o555);
+	try { await expect(adoptUnpackedRuntimeRelease(home, next)).rejects.toThrow(/^Detached daemon exited before becoming ready$/); }
+	finally { chmodSync(settings, 0o755); }
+	expect(launcher()).toContain(current);
+	expect(command(daemon().pid)).toContain(current);
 }, 60_000);
 
 it.each([["another part is installed", null], ["a hook refresh fails", "fails"], ["a hook refresh succeeds without touching them", "succeeds"]])("keeps settings edited while %s", async (_label, refreshing) => {
