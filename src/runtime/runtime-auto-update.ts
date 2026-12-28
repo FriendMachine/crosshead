@@ -294,7 +294,10 @@ const switchWhenQuiet = async (paths: Paths, excludePid: number, deps: IdleUpdat
 		// Leave its daemon alone if it runs, and start it if the interruption stopped it.
 		if (interrupted) {
 			try {
-				await deps.restore(paths.home, previous, { restart: false, interrupted, beforeRestart: () => holdReleaseSwitch(paths, "restarting") });
+				await deps.restore(paths.home, previous, { restart: false, interrupted, beforeRestart: () => {
+					if (daemonRunsOrganizationalWorker(paths)) throw new Error("The organizational worker needs an explicit operator restart");
+					holdReleaseSwitch(paths, "restarting");
+				} });
 			} catch (restoreError) {
 				const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));
 				writeJsonFile(updateStateFile(paths), { ...state, error: message, retryAtMs: deps.now() + AUTO_UPDATE_FAILED_RETRY_MS });

@@ -133,21 +133,28 @@ it.each([
 	["finishes an interrupted install", false, false],
 	["finishes an install interrupted after the daemon was stopped", false, true],
 	["goes back to the previous release when an interrupted install cannot be finished", true, false],
+	["replaces the new release's daemon when it goes back", "adapter", true],
 ])("%s", async (_label, broken, stopped) => {
 	const { maintainRuntimeWhenIdle } = await import("../../src/runtime/runtime-auto-update");
-	const { adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } = await import("../../src/runtime/local-runtime");
+	const { adoptUnpackedRuntimeRelease, applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists, startDetachedRuntimeDaemon } = await import("../../src/runtime/local-runtime");
 	// Killed right after the core was installed: launchers and record name the new
 	// release, while the adapters and the running daemon are still the old one.
 	const before = daemon();
 	const release = path.join(home, "lib", "runtime", next);
 	unpack(release, "0.8.2");
-	if (broken) writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+	if (broken === true) writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+	if (broken === "adapter") writeFileSync(path.join(release, "dist", "runtime", "claude-code-adapter.js"), 'exports.installClaudeCodeAdapter = async () => { throw new Error("adapter"); };');
 	for (const file of ["bin/crosshead", "bin/xhd", "bin/onlybotsctl", "bin/crossheadd", "bin/onlybotsd", "state/installed-release.json"].map(name => path.join(home, name))) {
 		writeFileSync(file, readFileSync(file, "utf8").replaceAll(current, next));
 	}
 	writeFileSync(path.join(home, "state", "release-update.json"), JSON.stringify({ checkedAtMs: Date.now(), installed: current, available: next, sha256: "b".repeat(64), daemon: { running: true, port: before.port }, status: "switching" }));
 	expect(command(before.pid)).toContain(current);
 	if (stopped) cli("stop");
+	// A hook that ran after the interruption already started the new daemon.
+	if (broken === "adapter") {
+		await startDetachedRuntimeDaemon({ home, port: before.port, daemonScriptPath: path.join(release, "dist", "runtime", "daemon.js") });
+		expect(command(daemon().pid)).toContain(next);
+	}
 	const unused = async () => { throw new Error("The network is not needed"); };
 	const result = await maintainRuntimeWhenIdle(home, {
 		inspect: unused, verify: unused, download: unused, stage: stageDownloadedRuntimeRelease, staged: stagedRuntimeReleaseExists,
@@ -163,7 +170,7 @@ it.each([
 	expect(await hook("UserPromptSubmit", "after", { prompt: "Is anything saved?" })).toMatchObject({ code: 0, stderr: "" });
 }, 60_000);
 
-it.each([["another part is installed", false], ["the hooks are refreshed", true]])("keeps settings edited while %s", async (_label, refreshing) => {
+it.each([["another part is installed", null], ["a hook refresh fails", "fails"], ["a hook refresh succeeds without touching them", "succeeds"]])("keeps settings edited while %s", async (_label, refreshing) => {
 	const { adoptUnpackedRuntimeRelease } = await import("../../src/runtime/local-runtime");
 	if (refreshing) cli("quickstart", "--scope", "project", "--adapter", "claude-code", "--api-base", "http://127.0.0.1:0", "--profile", "local", "--workspace-root", project);
 	const release = path.join(home, "lib", "runtime", next);
@@ -172,14 +179,15 @@ it.each([["another part is installed", false], ["the hooks are refreshed", true]
 	const edit = settings.map(file => `fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(file)}, "utf8")), userEdit: true }));`).join("");
 	// Either the adapter then builds on that edit and the daemon fails to start,
 	// or the refresh itself gives up because the settings changed under it.
-	const [module, name, failure] = refreshing ? ["workspace-hooks.js", "refreshWorkspaceHooks", 'throw new Error("Settings changed");'] : ["local-runtime.js", "installRuntimeCore", ""];
+	const [module, name] = refreshing ? ["workspace-hooks.js", "refreshWorkspaceHooks"] : ["local-runtime.js", "installRuntimeCore"];
+	const failure = refreshing === "fails" ? 'throw new Error("Settings changed");' : "";
 	const file = path.join(release, "dist", "runtime", module);
 	writeFileSync(file, `${readFileSync(file, "utf8")}
 const original = exports.${name};
 Object.defineProperty(exports, "${name}", { value: async options => { ${failure ? "" : "const result = await original(options);"} const fs = require("fs"); ${edit} ${failure || "return result;"} } });
 `);
 	writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
-	await expect(adoptUnpackedRuntimeRelease(home, next)).rejects.toThrow(refreshing ? "Settings changed" : "daemon");
+	await expect(adoptUnpackedRuntimeRelease(home, next)).rejects.toThrow(refreshing === "fails" ? "Settings changed" : "daemon");
 	expect(settings.length).toBeGreaterThan(0);
 	for (const file of settings) expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ userEdit: true });
 	expect(launcher()).toContain(current);

@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { daemonOwnerIsLive, probeRuntimeDaemonHealth } from "../../src/runtime/daemon-ownership";
+import { daemonOwnerIsLive, probeRuntimeDaemonHealth, readRuntimeDaemonHealth } from "../../src/runtime/daemon-ownership";
 import { daemonFile, ensureRuntimeHomeLayout, loadDaemonState, saveDaemonState } from "../../src/runtime/runtime-persistence";
 import { stopDetachedRuntimeDaemon } from "../../src/runtime/local-runtime";
 import { reportHookFailure } from "../../src/runtime/hook-runtime";
@@ -77,6 +77,18 @@ describe("hook daemon recovery", () => {
 		setTimeout(() => rmSync(marker), 7_000);
 		await ensureHookRuntime(home);
 		expect(await probeRuntimeDaemonHealth(loadDaemonState(paths))).toBe(true);
+	}), 30_000);
+
+	it("starts the installed release, even from a hook of an older one", async () => fixture(async home => {
+		const paths = ensureRuntimeHomeLayout(home);
+		const runtime = path.join(paths.libRuntime, "installed", "dist", "runtime");
+		cpSync(path.resolve(__dirname, "../../dist"), path.join(paths.libRuntime, "installed", "dist"), { recursive: true });
+		symlinkSync(path.resolve(__dirname, "../../node_modules"), path.join(paths.libRuntime, "installed", "node_modules"));
+		for (const [name, script] of [["onlybotsctl", "cli.js"], ["onlybotsd", "daemon.js"]]) {
+			writeFileSync(path.join(paths.bin, name), `#!/bin/sh\nnode '${path.join(runtime, script)}' "$@"\n`, { mode: 0o755 });
+		}
+		await ensureHookRuntime(home);
+		expect((await readRuntimeDaemonHealth(loadDaemonState(paths)))?.daemonScriptPath).toBe(path.join(runtime, "daemon.js"));
 	}), 30_000);
 
 	it("honors disabled autostart and refuses to relaunch a paid worker", async () => fixture(async home => {

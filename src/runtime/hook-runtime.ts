@@ -12,11 +12,7 @@ export const ensureHookRuntime = async (home: string): Promise<void> => {
 	// written its marker, and one that sees it calls the switch off.
 	recordHostActivity(paths);
 	const switchDeadline = Date.now() + HOOK_SWITCH_WAIT_MS;
-	let waited = false;
-	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) {
-		waited = true;
-		await pause(50);
-	}
+	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) await pause(50);
 	/** True when this hook started the daemon. Throws when it is not allowed to. */
 	const start = async (state: ReturnType<typeof readDaemonOwnershipState>): Promise<boolean> => {
 		if ((process.env.CROSSHEAD_HOOK_AUTOSTART ?? process.env.ONLYBOTS_HOOK_AUTOSTART) === "0") {
@@ -29,8 +25,9 @@ export const ensureHookRuntime = async (home: string): Promise<void> => {
 			throw new Error("Crosshead organizational worker needs an explicit operator restart");
 		}
 		try {
-			// This process may still be the release from before the switch.
-			const installed = waited ? inspectInstalledRuntimeRelease(paths).daemonScriptPath : null;
+			// This hook may belong to a release from before an update: OpenCode and
+			// Hermes keep using the one that they were started with.
+			const installed = inspectInstalledRuntimeRelease(paths).daemonScriptPath;
 			await startDetachedRuntimeDaemon({ home, ...(installed ? { daemonScriptPath: installed } : {}) });
 			return true;
 		} catch {

@@ -677,12 +677,15 @@ export const readWorkspacePolicyForHook = (
   }
 };
 
-export const refreshWorkspaceHooks = async (home: string): Promise<void> => {
+/** Returns the files it wrote, so that an update can tell them from a user's edits. */
+export const refreshWorkspaceHooks = async (home: string): Promise<string[]> => {
   const paths = resolveRuntimePaths(home);
-  await withWorkspaceSetupLock(paths, async () => {
+  return withWorkspaceSetupLock(paths, async () => {
     const policy = readWorkspaceHookPolicy(paths);
-    if (!policy) return;
-    applyWorkspaceHookPlan(planWorkspaceHooks({ home, scope: policy.scope, targets: [], refresh: true }));
+    if (!policy) return [];
+    const plan = planWorkspaceHooks({ home, scope: policy.scope, targets: [], refresh: true });
+    applyWorkspaceHookPlan(plan);
+    return plan.edits.map(edit => edit.file);
   });
 };
 

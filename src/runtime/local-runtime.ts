@@ -43,7 +43,7 @@ import semver from "semver";
 
 import { OperatorRuntimePolicyBroker, type OperatorWorkspaceManifest } from "./operator-policy";
 import { HOSTED_PI_CONTROLLER_ADAPTER, HOSTED_PI_CONTROLLER_MANIFEST, hostedControllerProcessIsLive, type HostedControllerProcess } from "./hosted-pi-controller-manifest";
-import { acquireRuntimeDaemonOwnership, daemonOwnerIsLive, probeRuntimeDaemonHealth, readDaemonOwnershipState, type RuntimeDaemonOwnership } from "./daemon-ownership";
+import { acquireRuntimeDaemonOwnership, daemonOwnerIsLive, probeRuntimeDaemonHealth, readDaemonOwnershipState, readRuntimeDaemonHealth, type RuntimeDaemonOwnership } from "./daemon-ownership";
 import { describeFetchFailure, fetchCauses, hostedSessionMatches, normalizeApiBase, HostedOnlyBotsClient, HostedOnlyBotsRequestError, PROXY_REFUSAL, type HostedSession, type AccountLinkRequest, type AccountLinkStatus } from "./hosted-client";
 export { describeFetchFailure } from "./hosted-client";
 import { isLocalOnlyRuntimeProfile, preserveLegacyLocalHotOwner, readLocalHotMemory } from "./local-hot-memory";
@@ -1727,7 +1727,7 @@ export const reapplyManagedRuntimeRelease = async (
 	paths: RuntimePaths,
 	release: DownloadedRuntimeRelease,
 	specs: ManagedAdapterReinstallSpec[],
-	step: <T>(install: () => Promise<T>, ownFiles: () => string[], undoesItself?: boolean) => Promise<T> = install => install()
+	step: <T>(install: () => Promise<T>, ownFiles: (result?: T) => string[], undoesItself?: boolean) => Promise<T> = install => install()
 ): Promise<{
 	coreVersion: string;
 	adapters: Array<{ name: RuntimeAdapterName; version: string }>;
@@ -1819,7 +1819,7 @@ export const reapplyManagedRuntimeRelease = async (
 
 	if (workspacePolicy) {
 		const scoped = require(workspaceModule) as { refreshWorkspaceHooks: typeof refreshWorkspaceHooks };
-		await step(() => scoped.refreshWorkspaceHooks(paths.home), () => workspaceFiles, true);
+		await step(() => scoped.refreshWorkspaceHooks(paths.home), written => written ?? workspaceFiles, true);
 	}
 
 	return {
@@ -1966,11 +1966,14 @@ const applyRuntimeRelease = async (
 			...(loadAdapterRecord(paths, name)?.managedFiles ?? []),
 		]),
 	]);
+	// An install can start managing these when a host's plugin was turned off.
+	const settingsFiles = specs.flatMap(spec => spec.name === "claude-code" && spec.workspaceRoot ? [path.join(spec.workspaceRoot, ".claude", "settings.json")]
+		: spec.name === "codex" && spec.hostHome ? [path.join(spec.hostHome, "hooks.json")] : []);
 	for (const directory of [paths.versionsCore, ...RUNTIME_ADAPTER_NAMES.map(name => path.join(paths.versionsAdapters, name))]) {
 		if (existsSync(directory)) for (const file of readdirSync(directory)) protectedFiles.add(path.join(directory, file));
 	}
 	// A user may keep these as symlinks. Refreshing the hooks has its own checks.
-	for (const file of workspaceHookFiles(paths)) {
+	for (const file of [...settingsFiles, ...workspaceHookFiles(paths)]) {
 		const stat = lstatSync(file, { throwIfNoEntry: false });
 		if (!stat || stat.isFile()) protectedFiles.add(file);
 	}
@@ -1989,18 +1992,19 @@ const applyRuntimeRelease = async (
 	const policyFile = path.join(paths.config, "workspace-hooks.json");
 	const written = new Map<string, Buffer | null>(backup.filter(({ file }) => file === policyFile || !file.startsWith(paths.home + path.sep)).map(({ file, bytes }) => [file, bytes]));
 	const edited = new Set<string>();
-	const step = async <T>(install: () => Promise<T>, ownFiles: () => string[], undoesItself = false): Promise<T> => {
-		const own = new Set(ownFiles());
+	const step = async <T>(install: () => Promise<T>, ownFiles: (result?: T) => string[], undoesItself = false): Promise<T> => {
+		const managed = ownFiles();
 		const before = new Map([...written.keys()].map(file => [file, readManaged(file)]));
 		for (const [file, bytes] of before) if (!same(bytes, written.get(file)!)) edited.add(file);
-		let installed = false;
+		let installed = false, result: T | undefined;
 		try {
-			const result = await install();
+			result = await install();
 			installed = true;
 			return result;
 		} finally {
 			// An adapter may stop managing a file that it cleaned up, or start managing one.
-			for (const file of ownFiles()) own.add(file);
+			// A refresh that reports what it wrote owns exactly that.
+			const own = new Set(Array.isArray(result) ? result as string[] : [...managed, ...ownFiles(result)]);
 			for (const [file, bytes] of before) {
 				const now = readManaged(file);
 				if (same(now, bytes)) continue;
@@ -2017,10 +2021,13 @@ const applyRuntimeRelease = async (
 		const reapplied = await reapplyManagedRuntimeRelease(paths, release, specs, step);
 		// A daemon may have started or stopped since: decide on what runs now.
 		priorDaemon = loadDaemonState(paths);
-		const running = priorDaemon.status === "running";
+		// After an interruption the record can be stale, or name the other release.
+		const running = priorDaemon.status === "running" && (!options.interrupted || daemonOwnerIsLive(priorDaemon));
+		const runs = running && options.interrupted ? (await readRuntimeDaemonHealth(priorDaemon))?.daemonScriptPath : undefined;
+		const otherRelease = runs !== undefined && path.resolve(runs) !== path.resolve(release.daemonScriptPath);
 		// An interrupted update may have stopped the daemon without starting it again.
 		if (!running && options.interrupted?.daemon.running) priorDaemon = { ...priorDaemon, port: options.interrupted.daemon.port };
-		const restart = running ? options.restart !== false : options.interrupted?.daemon.running === true;
+		const restart = running ? options.restart !== false || otherRelease : options.interrupted?.daemon.running === true;
 		if (restart) options.beforeRestart?.();
 		restartAttempted = restart;
 		const daemon = restart ? await restartRuntimeDaemon(paths, release, priorDaemon) : { restarted: false, port: priorDaemon.port };
@@ -2043,7 +2050,9 @@ const applyRuntimeRelease = async (
 				chmodSync(entry.file, entry.mode);
 			}
 		}
-		if (restartAttempted && previousRelease.daemonScriptPath) {
+		// An operator may have started the organizational worker meanwhile. Leave it alone.
+		const operatorsWorker = !priorDaemon.organizationalWorkerConfigPath && Boolean(loadDaemonState(paths).organizationalWorkerConfigPath);
+		if (restartAttempted && previousRelease.daemonScriptPath && !operatorsWorker) {
 			await stopDetachedRuntimeDaemon(paths.home);
 			await startDetachedRuntimeDaemon({ home: paths.home, daemonScriptPath: previousRelease.daemonScriptPath, port: priorDaemon.port ?? undefined,
 				organizationalWorkerConfigPath: priorDaemon.organizationalWorkerConfigPath ?? undefined });

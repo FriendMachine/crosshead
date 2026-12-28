@@ -230,6 +230,7 @@ export const hardenOmpExtensionSource = (
 					"      }",
 					"      await new Promise((resolve) => setTimeout(resolve, 50));",
 					"    }",
+					'    throw new Error("Crosshead is still restarting after an update");',
 					"  }",
 					"",
 					"  async request(method, route, {",
