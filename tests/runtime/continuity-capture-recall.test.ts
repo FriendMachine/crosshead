@@ -92,7 +92,7 @@ describe("evidence from a single finished tool call", () => {
     const evidence = evidenceFromToolCall("Bash", { command: "node tools/replay.js" }, { stdout: replay }, "/workspace");
     const partial = updateHotCheckpoints([], checkpoint({ summary: HOT_TURN_IN_PROGRESS, evidence }));
     const interrupted = renderHotCheckpoints(selectHotCheckpoints(snapshot(partial), "Implement the feed parser", "repo:work"), HOT_FULL_RENDER_LIMIT);
-    expect(interrupted).toContain("ended before finishing");
+    expect(interrupted).toContain("stopped before finishing");
     expect(interrupted).toContain('prefix "px:"');
     const finished = updateHotCheckpoints(partial, checkpoint({ summary: "Fixed the window bug." }));
     expect(finished).toHaveLength(1);

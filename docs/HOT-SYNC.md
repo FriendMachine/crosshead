@@ -28,6 +28,32 @@ sessions ahead of idle, merely recent history; synced profiles do not, so that
 every device retains the same set. The store allows 64 MiB per identity and API origin. A full or unwritable
 store fails the new capture explicitly and preserves existing pending captures.
 
+In Claude Code and Codex with memory in `assist` or `auto` mode, a request is saved when you
+send it, before any work happens. With source excerpts on, supported file reads, edits and
+shell commands then add the agent's latest notes (up to 3,000 characters), excerpts of what it
+read (within the limits above), and up to 20 files its edit tools changed. If a usage limit,
+crash or closed terminal ends the turn without a final response, the next session gets what
+was saved up to that point. This is a best-effort summary: it does not include later notes,
+files changed by shell commands, or the conversation itself. With source excerpts off, only
+the request is saved.
+
+A new session's first prompt is offered unfinished work from the last seven days. Asking it
+to continue, or naming the task, brings it up even if another session has finished since.
+Saying "continue" in the same session keeps the original request, anything you added since,
+the latest notes and the edits together in one record, including after several interruptions.
+
+The finished turn replaces all of this. On a synced profile, an update that has not been
+uploaded yet is replaced instead of queued. A long turn can still upload its request and
+several stages of progress while it runs, and unfinished work has to sync before another
+computer can see it. The latest two requests sit outside the checkpoint and character
+limits above, so they do not push out a finding. An older client counts them as ordinary
+checkpoints until it updates. A notification from the host is not saved as a request, but
+work the agent does in response to one is.
+
+If a profile name is given a new key or service while a local write is still queued, the
+write is kept in `state/held-hot-*.json` and not delivered to the new identity. Writes queued
+before 0.8.3 carry no identity and are delivered as before.
+
 A checkpoint's evidence may carry the git state of the workspace it was
 captured in (`evidence.workspace`: HEAD, branch, uncommitted changes, and up to
 10 untracked files with content hashes; names that look private are left out), and command output may carry the

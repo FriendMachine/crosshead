@@ -11,6 +11,18 @@ This client source is licensed under the
 part of this repository or that license. The Crosshead name and brand assets
 are covered by [TRADEMARKS.md](TRADEMARKS.md).
 
+## See what it saved
+
+```bash
+crosshead inspect
+```
+
+Run this in a connected project. On one screen it shows recent sessions in Claude Code
+and Codex, the decisions you saved, and the saved work your next session will receive.
+It reads saved memory and git status on this computer, needs no account, and changes no
+files. What a session receives depends on its first prompt, so pass `--prompt "fix the retry bug"` to check a
+specific one. Use `--host codex` or `--host claude-code` to choose the tool.
+
 ## Install
 
 ### Claude Code and Codex: plugin
@@ -191,7 +203,7 @@ same bytes (see [Releases](#releases)).
 
 ## Choose what memory can retain
 
-By default Crosshead keeps bounded task summaries, explicitly saved memory, and
+By default Crosshead keeps your requests, bounded task summaries, explicitly saved memory, and
 bounded excerpts of the workspace files and command output your agent reads
 while it works. The excerpts are what let a fresh session recover an exact
 specification or rule instead of a summary of it.
@@ -235,9 +247,11 @@ For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
   redact key material and session tokens.
 - The Crosshead plugin (or, without it, the adapter installer) registers
   Claude Code and Codex hooks. On session start and each
-  turn, the hook asks the local daemon for context. After a turn, the daemon
-  records where the work stands as hot memory and writes it to the hosted
-  service. Promotion to warm memory and archiving to cold memory follow your
+  turn, the hook asks the local daemon for context. In `assist` and `auto` modes the
+  daemon saves your request when you send it, the agent's notes and edited file
+  names while it works, and where the work stands after the turn. On a synced
+  profile this hot memory is written to the hosted service, including for a
+  turn that never finishes. Promotion to warm memory and archiving to cold memory follow your
   memory mode (`crosshead memory mode`).
 - Hot-memory documents are signed by the local identity before upload and are
   ignored on read if the signature, identity, or scope does not verify.

@@ -118,7 +118,7 @@ describe("real adapter local hot-memory path", () => {
 		writeFileSync(queue, original);
 		const input = { workspaceRoot: "/fixture-project", sessionId: "session", turnId: "upgrade", prompt: "Continue" };
 		await deadline(h.adapter.prepareTurn(input));
-		expect(h.sync.status().pendingCount).toBe(1);
+		expect(h.sync.status().pendingCount).toBe(2); // the imported finding, then this request
 		// Simulate a crash after the outbox fsync but before legacy-row removal.
 		writeFileSync(queue, original);
 		await deadline(h.adapter.completeTurn({ ...input, packId: null, goal: input.prompt, summary: "A new post-upgrade finding" }));

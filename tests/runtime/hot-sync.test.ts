@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
-import { HotSyncReplica, type HotSyncTransport } from "../../src/runtime/hot-sync-replica";
+import { HOT_REQUEST_ONLY } from "../../src/runtime/hot-continuity";
+import { HotSyncReplica, retainHotSync, type HotSyncTransport } from "../../src/runtime/hot-sync-replica";
 import { mergeHotSync, signHotSync, verifyHotSync } from "../../src/runtime/hot-sync-signing";
 import { HOT_SYNC_VERSION, type HotSyncSnapshot, type HotSyncCheckpoint } from "../../src/protocol/hot-sync";
 const key = generateSecretKey(), nsec = nip19.nsecEncode(key), npub = nip19.npubEncode(getPublicKey(key));
@@ -90,5 +91,29 @@ describe("signed hot sync", () => {
 		finally {
 			rmSync(home, { recursive: true, force: true });
 		}
+	});
+	it("drops a late request from an offline device instead of a finding, and stays within the wire limit", async () => {
+		const home = mkdtempSync(path.join(tmpdir(), "xhd-sync-late-")), server = new Server();
+		try {
+		const make = (device: string) => new HotSyncReplica({ stateDir: path.join(home, device), origin: "https://crosshead.sh", npub, nsec, namespace: "default", scope: "codex" }, server);
+		const row = (id: string, summary: string, goal: string, minutesAgo: number) => ({ id, deviceId: id, runtime: "codex", workspaceId: "w", sessionId: id, turnId: id, goal, summary, occurredAt: new Date(Date.now() - minutesAgo * 60_000).toISOString() });
+		const a = make("late-a"), b = make("late-b");
+		b.capture(row("late", HOT_REQUEST_ONLY, "l".repeat(5000), 90));
+		a.capture(row("finding", "\u4e16".repeat(28_000), "Big finding", 60));
+		for (const [id, minutes] of [["one", 3], ["two", 2]] as const) a.capture(row(id, HOT_REQUEST_ONLY, "\u754c".repeat(3000), minutes));
+		for (let i = 0; i < 4; i++) await a.sync();
+		await b.sync(); await b.sync(); await a.sync();
+		for (const replica of [a, b]) {
+			const { local, pendingCount, error } = replica.inspect();
+			const ids = local.document.checkpoints.map(c => c.id);
+			expect([pendingCount, error]).toEqual([0, null]);
+			expect(ids).toContain("finding");
+			expect(ids.sort()).toEqual(["finding", "one", "two"]);
+			// Larger requests give way rather than overflow the signed document.
+			const wide = retainHotSync({ ...local.document, checkpoints: local.document.checkpoints.map(c => c.id === "finding" ? c : { ...c, goal: "\u754c".repeat(6000) }) });
+			expect(wide.checkpoints.map(c => c.id)).toEqual(["finding", "two"]);
+			expect(() => signHotSync(wide, nsec)).not.toThrow();
+		}
+		} finally { rmSync(home, { recursive: true, force: true }); }
 	});
 });

@@ -87,6 +87,7 @@ export const scopedHandoffBinding = (home: string | undefined, host: HandoffHost
 		sourceExcerpts: selected.binding.sourceExcerpts,
 		legacyUnscoped: selected.binding.legacyUnscoped ?? false,
 		legacyBefore: selected.binding.legacyBefore,
+		legacyNpub: selected.binding.legacyNpub,
 	};
 };
 

@@ -114,7 +114,8 @@ export class HotSyncManager {
 	}
 	private persist(): void { writeHotSyncState(this.metadataFile, this.metadata); }
 	private digest(value: string): string { return createHmac("sha256", this.config.nsec).update(`crosshead-workspace-v1\n${value}`).digest("hex"); }
-	workspace(raw: string): string {
+	/** The project's portable id, without registering it. */
+	private identify(raw: string): string {
 		if (this.metadata.workspaces[raw])
 			return this.metadata.workspaces[raw]!;
 		let remote: string | null = null;
@@ -124,7 +125,12 @@ export class HotSyncManager {
 				remote = canonicalGitRemote(execFileSync("git", [...SAFE_GIT_ARGS, "-C", root, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] }));
 			}
 			catch { }
-		const id = this.digest(remote ? `git:${remote}` : `local:${raw}`);
+		return this.digest(remote ? `git:${remote}` : `local:${raw}`);
+	}
+	workspace(raw: string): string {
+		if (this.metadata.workspaces[raw])
+			return this.metadata.workspaces[raw]!;
+		const id = this.identify(raw);
 		this.metadata.workspaces[raw] = id;
 		this.nextLegacyCheck = 0;
 		this.workspaceGeneration++;
@@ -172,11 +178,11 @@ export class HotSyncManager {
 		const kept = new Set(latestPerTurn(candidates).map(c => c.id));
 		return candidates.filter(c => !kept.has(c.id)).map(c => c.id);
 	}
-	readWorkspace(runtime: string, raw: string): Record<string, unknown> { this.activate(runtime, raw); return this.read(workspaceHotScope(runtime, this.workspace(raw))!); }
+	readWorkspace(runtime: string, raw: string): Record<string, unknown> { this.activate(runtime, raw); return this.read(workspaceHotScope(runtime, this.workspace(raw))!, false, raw, true); }
 	/** Read only the verified partition belonging to this profile and workspace. */
 	decisionHistory(raw: string): HotSyncCheckpoint[] {
 		if (![...this.replicas.keys()].some(isDecisionScope)) return [];
-		const workspace = this.workspace(raw);
+		const workspace = this.identify(raw);
 		const scope = workspaceHotScope(DECISION_RUNTIME, workspace)!;
 		const replica = this.replicas.get(scope);
 		if (!replica) return [];
@@ -187,7 +193,12 @@ export class HotSyncManager {
 			throw new Error("Invalid or conflicting decision partition. Inspect the signed hot-sync scope.");
 		return document.checkpoints;
 	}
-	read(scope = "all", inspect = false): Record<string, unknown> {
+	/**
+	 * Several checkouts can share one project. `as` includes the asking folder even before it is
+	 * registered; `only` leaves out the others, so a capture builds on its own project's record.
+	 */
+	read(scope = "all", inspect = false, as?: string, only = false): Record<string, unknown> {
+		const asked = as === undefined ? undefined : this.identify(as);
 		const entries = (scope === "all" ? [...this.replicas.entries()] : [[scope, this.replica(scope)] as const]).flatMap(([name, replica]) => {
 			if (isDecisionScope(name) && !inspect) return [];
 			const r = replica.inspect();
@@ -196,20 +207,22 @@ export class HotSyncManager {
 			const disputed = hotSyncConflictIds(r.local.document);
 			const candidates = inspect ? r.local.document.checkpoints : latestPerTurn(r.local.document.checkpoints.filter(c => !c.conflictOf && !superseded.has(c.id) && !disputed.has(c.id)));
 			const portable = candidates[0]?.workspaceId;
-			const aliases = Object.entries(this.metadata.workspaces).filter(([, id]) => id === portable).map(([raw]) => raw);
+			const aliases = Object.entries(this.metadata.workspaces).filter(([raw, id]) => id === portable && !(only && asked === portable && raw !== as)).map(([raw]) => raw);
+			if (as !== undefined && asked === portable && !aliases.includes(as)) aliases.push(as);
 			// Unmapped remote projects are inspectable but cannot cross into another workspace.
 			return (aliases.length ? aliases : [portable ?? "unmapped"]).map(workspaceId => ({ scope: name, content: JSON.stringify({ workspaceId, continuityCheckpoints: candidates.map(c => ({ ...c, workspaceId })) }), integrity: "verified", sync: { pending: r.pendingReset || r.pendingCount > 0, pendingCount: r.pendingCount, lastSuccessfulSyncAt: r.lastSyncedAt, error: r.error, discardedByReset: r.discardedByReset, conflicts: r.local.document.checkpoints.filter(c => c.conflictOf || hotSyncConflictIds(r.local.document).has(c.id)).length } }));
 		});
 		return scope === "all" ? { scope, scopes: entries } : entries[0] ?? { scope, content: "" };
 	}
-	capture(_scope: string, checkpoint: Omit<HotSyncCheckpoint, "deviceId">): void {
+	capture(_scope: string, checkpoint: Omit<HotSyncCheckpoint, "deviceId">, keepTime = false): string {
 		const workspaceId = this.workspace(checkpoint.workspaceId);
 		const scope = workspaceHotScope(checkpoint.runtime, workspaceId)!;
 		this.active.add(scope);
-		this.replica(scope).capture({ ...checkpoint, workspaceId, deviceId: this.metadata.deviceId });
+		const savedAt = this.replica(scope).capture({ ...checkpoint, workspaceId, deviceId: this.metadata.deviceId }, keepTime);
 		this.persist();
 		if (!this.failures)
 			this.nextSync = Math.min(this.nextSync, Date.now() + 1250);
+		return savedAt;
 	}
 	private captureLegacy(raw: string, runtime: string, checkpoint: Record<string, unknown>): void {
 		const digest = createHash("sha256").update(JSON.stringify(checkpoint)).digest("hex");

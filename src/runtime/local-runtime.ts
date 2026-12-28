@@ -11,6 +11,7 @@ import { startTokenUsageSync } from "./token-usage-sync";
 import { parsePrivateMemoryErasureChallenge, signPrivateMemoryErasureChallenge } from "./erasure-proof";
 import { closesLessonAccess, lessonControl } from "./project-lessons";
 import { reviewDecisions } from "./decision-review";
+import { withQueuedHotWrites } from "./local-hot-queue";
 import { decisionControl } from "./decisions";
 import { getHotSyncManager, hotSyncEnabled, stopHotSyncManagers } from "./hot-sync-manager";
 import { shellQuote, writeManagedFile } from "./adapter-utils";
@@ -3764,7 +3765,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		});
 		const profile = loadProfile(this.paths, resolvedProfileName);
 		if (profile && isLocalOnlyRuntimeProfile(profile)) {
-			return readLocalHotMemory(this.paths.state, scope, profile);
+			return withQueuedHotWrites(readLocalHotMemory(this.paths.state, scope, profile), this.paths, profile);
 		}
 		if (profile && hotSyncEnabled()) {
 			const manager=getHotSyncManager({stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName:resolvedProfileName});
@@ -3808,7 +3809,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			// No hosted index exists for this profile. Answer from local hot memory.
 			const query = typeof payload.query === "string" ? payload.query : "";
 			const workspaceId = typeof payload.local_workspace_id === "string" ? payload.local_workspace_id : null;
-			const results = searchHotCheckpoints(readLocalHotMemory(this.paths.state, "all", profile), query, Number(payload.top_k) || 10, workspaceId);
+			const results = searchHotCheckpoints(withQueuedHotWrites(readLocalHotMemory(this.paths.state, "all", profile), this.paths, profile), query, Number(payload.top_k) || 10, workspaceId);
 			return { scope: "local_hot_memory", query, count: results.length, results };
 		}
 		delete payload.local_workspace_id;
