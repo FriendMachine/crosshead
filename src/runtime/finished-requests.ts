@@ -4,6 +4,12 @@ import type { UsageHost } from "./token-usage-transcript";
 
 const AUTOMATIC = /^(<(?!pasted_content)[a-z][\w-]*|\[SYSTEM|\/plan .{300}|You are (a|an|the|reviewing|running)\b|Review (only|this|the) .{0,60}(diff|below|commit|release)|Your claude\.ai usage limit)/is;
 
+// Narrower than AUTOMATIC: that decides what to count, this what to keep. "Review this diff" and
+// "<Button> does not submit" are tasks worth keeping. Only tags the hosts write count.
+const NOTIFICATION = /^(<(?:task-notification|system-reminder|teammate-message|user-prompt-submit-hook|local-command-(?:stdout|stderr|caveat)|command-(?:name|message|args)|bash-(?:input|stdout|stderr))[\s>]|\[SYSTEM|Your claude\.ai usage limit)/i;
+/** A notification the host wrote, rather than a request someone would want carried on. */
+export const isNotificationPrompt = (prompt: string | null | undefined): boolean => !prompt?.trim() || NOTIFICATION.test(prompt.trim());
+
 /** Whether a prompt reads like something a person typed, rather than a notification, a helper brief or a scheduled job. */
 export const isPersonRequest = (prompt: string | null | undefined): boolean => {
 	const typed = (prompt ?? "").trim().replace(/<pasted_content[^<>]*>[\s\S]*?<\/pasted_content[^<>]*>/g, " ").trim();

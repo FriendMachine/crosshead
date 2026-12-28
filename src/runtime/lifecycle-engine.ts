@@ -21,12 +21,14 @@ import { DURABLE_INBOX_STATUSES, DURABLE_INBOX_TERMINAL_STATUSES } from "../prot
 import { HOT_SCOPE_ALL } from "../protocol/memory";
 import { HANDOFF_IMPORT_COMMAND, IMPORTED_HANDOFF_TURN_PREFIX } from "./handoff-import";
 import { hotCheckpointUseKey, readHotUse } from "./hot-use";
-import { captureHotFinding, type HotCheckpointLastUsed, HOT_TURN_IN_PROGRESS, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
+import { overlayHotWrites } from "./local-hot-queue";
+import { isNotificationPrompt } from "./finished-requests";
+import { readHotCheckpoints, captureHotFinding, type HotCheckpointLastUsed, HOT_REQUEST_ONLY, inProgressSummary, readProgressSummary, replacedTurns, isRequestOnly, isUnfinished, PROGRESS_FILES, type TurnProgress, renderHotCheckpoints, selectHotCheckpoints, updateHotCheckpoints } from "./hot-continuity";
 import { lessonControl } from "./project-lessons";
 import { classifyFinding, makeBasis } from "./finding-basis";
 import { decisionPointers, readDecisions } from "./decisions";
 import { sourceFilePath } from "./workspace-state";
-import { normalizeTaskEvidence } from "./task-evidence";
+import { normalizeTaskEvidence, credentialLikeContent, privateEvidencePath } from "./task-evidence";
 import {
   buildHotContextActionCue,
   extractHotContextProjectPaths,
@@ -302,6 +304,8 @@ type RuntimeQueueItem =
       id: string;
       key: string;
       kind: "hot_write";
+      /** Who captured this. Absent on writes queued before 0.8.3. */
+      identityScope?: string;
       profileName: string;
       eventId: string;
       sessionId: string | null;
@@ -930,10 +934,23 @@ const boundedRecentEvents = (value: unknown, nextEntry: Record<string, unknown>)
   return [...current.slice(-4), nextEntry];
 };
 
+/** The agent's own words and edits from an unfinished turn, as data for the next session. */
+const normalizeProgress = (value: unknown): TurnProgress | undefined => {
+  const progress = asRecord(value);
+  const strings = (list: unknown): string[] => (Array.isArray(list) ? list : []).filter((item): item is string => typeof item === "string" && item.length > 0);
+  const notes = readProgressSummary(inProgressSummary({ notes: strings(progress?.notes).filter(note => !credentialLikeContent(note)), files: [] })).notes, files = strings(progress?.files).filter(file => !privateEvidencePath(file)).slice(-PROGRESS_FILES);
+  return notes.length || files.length ? { notes, files } : undefined;
+};
+
+/** A request worth keeping before any work is recorded, in a turn that can be told apart. */
+const checkpointsRequest = (event: RuntimeLifecycleEvent): boolean =>
+  event.type === "turn.started" && event.payload.checkpointRequest === true && Boolean(event.sessionId && event.turnId) && !isNotificationPrompt(asString(event.payload.goal));
+
 const buildHotState = (
   currentHot: Record<string, unknown>,
   event: RuntimeLifecycleEvent,
-  lastUsed?: HotCheckpointLastUsed
+  lastUsed?: HotCheckpointLastUsed,
+  startedAt?: string
 ): Record<string, unknown> => {
   const currentWorkspaceId = asString(currentHot.workspaceId) ?? asString(currentHot.workspace_id);
   const baseHot = event.workspaceId && currentWorkspaceId !== event.workspaceId ? {} : currentHot;
@@ -959,6 +976,13 @@ const buildHotState = (
     asString(payload.goal) ??
     asString(payload.command) ??
     `${event.type}`;
+  if (event.type === "turn.started") {
+    return { ...baseHot, runtime: event.runtime, profileName: event.profileName, workspaceId: event.workspaceId, sessionId: event.sessionId, updatedAt: event.occurredAt,
+      continuityCheckpoints: updateHotCheckpoints(baseHot.continuityCheckpoints, {
+        runtime: event.runtime, workspaceId: event.workspaceId, sessionId: event.sessionId, turnId: event.turnId,
+        goal: asString(payload.goal) ?? "", summary: HOT_REQUEST_ONLY, occurredAt: event.occurredAt,
+      }, lastUsed) };
+  }
   const nextState: Record<string, unknown> = {
     ...baseHot,
     runtime: event.runtime,
@@ -1030,11 +1054,20 @@ const buildHotState = (
 
   // A tool result observed mid-turn is checkpointed at once: a session that is
   // killed or crashes never reaches turn.completed, and would otherwise leave nothing.
-  const toolEvidence = event.type === "tool.completed" && Boolean(normalizeTaskEvidence(payload.taskEvidence)?.sources.length);
+  const progress = event.type === "tool.completed" && payload.checkpointOnly === true ? normalizeProgress(payload.progress) : undefined;
+  const toolEvidence = event.type === "tool.completed" && (Boolean(progress) || Boolean(normalizeTaskEvidence(payload.taskEvidence)?.sources.length));
+  // What this turn already saved. A later capture without notes, or a compaction, must not erase it.
+  const saved = event.turnId && event.sessionId ? readHotCheckpoints(baseHot.continuityCheckpoints).find(entry => entry.runtime === event.runtime &&
+    entry.sessionId === event.sessionId && entry.turnId === event.turnId && entry.origin !== "remember")?.summary : undefined;
+  const working = Boolean(saved) && isUnfinished({ summary: saved }) && saved !== HOT_REQUEST_ONLY;
+  const inProgress = toolEvidence || (event.type === "compact.started" && Boolean(event.turnId) && !(saved && !isUnfinished({ summary: saved })) && (working || Boolean(normalizeTaskEvidence(payload.taskEvidence)?.sources.length))) ? inProgressSummary(progress ?? { notes: [], files: [] }) : null;
   if (explicitMemory || importedHandoff || toolEvidence || event.type === "turn.completed" || event.type === "turn.failed" || event.type === "session.ended" || event.type === "compact.started") {
     const transcript = Array.isArray(payload.transcript) ? payload.transcript : [];
     const assistant = transcript.slice().reverse().map(asRecord).find((item) => item?.role === "assistant");
-    const finding = explicitMemory ?? importedHandoff ?? (toolEvidence ? HOT_TURN_IN_PROGRESS : null) ?? asString(payload.turnSummary) ?? asString(payload.turn_summary) ?? asString(payload.summary) ?? asString(assistant?.content) ?? summary;
+    const reported = explicitMemory ?? importedHandoff ?? inProgress ?? asString(payload.turnSummary) ?? asString(payload.turn_summary) ?? asString(payload.summary) ?? asString(assistant?.content) ?? summary;
+    const placeholder = (text: string): boolean => /^(?:(?:Codex|Claude Code)\s+)?(?:session (?:started|ended)|(?:completed|failed) a hooked turn)[.!\s]/i.test(text);
+    // A stop without a final message leaves the turn unfinished, however the host described it.
+    const finding = !explicitMemory && !importedHandoff && saved && placeholder(reported) ? (saved === HOT_REQUEST_ONLY ? inProgressSummary({ notes: [], files: [] }) : saved) : reported;
     // Lifecycle acknowledgments describe transport, not findings. They must not
     // replace a completed turn's substantive checkpoint.
     let evidence = normalizeTaskEvidence(payload.taskEvidence);
@@ -1046,7 +1079,7 @@ const buildHotState = (
       const basis = makeBasis(event.workspaceId,kind,files,explicitMemory ? "explicit save" : "observed turn",revision);
       evidence = { ...(evidence ?? {version:1,sources:[],coverage:"unavailable",omitted:0}), basis };
     }
-    if (explicitMemory || importedHandoff || evidence?.sources.length || (event.type !== "compact.started" && !/^(?:(?:Codex|Claude Code)\s+)?(?:session (?:started|ended)|(?:completed|failed) a hooked turn)[.!\s]/i.test(finding))) {
+    if (explicitMemory || importedHandoff || evidence?.sources.length || (event.type !== "compact.started" && ((finding !== reported && saved !== HOT_REQUEST_ONLY) || (finding === reported && !placeholder(finding))))) {
       // One imported handoff per workspace: a new import (or the same capsule again, from any
       // session) replaces the earlier one, so imports cannot crowd out the workspace's own history.
       const priorCheckpoints = importedHandoff && Array.isArray(baseHot.continuityCheckpoints)
@@ -1061,7 +1094,7 @@ const buildHotState = (
 	turnId: explicitMemory ? event.eventId : importedHandoff ? (importedHandoffTurnId ?? event.eventId) : event.turnId,
 	goal: continuityOutcome?.goal ?? asString(payload.goal) ?? "",
 	...(explicitMemory ? { origin: "remember" as const } : {}),
-	summary: captureHotFinding(finding), occurredAt: event.occurredAt,
+	summary: captureHotFinding(finding), occurredAt: event.occurredAt, ...(startedAt ? { startedAt } : {}),
 	...(evidence ? { evidence } : {}),
       }, lastUsed);
     }
@@ -1562,6 +1595,7 @@ const shouldQueueHotWrite = (mode: RuntimeLifecycleMemoryMode, event: RuntimeLif
     return false;
   }
   return (
+    checkpointsRequest(event) ||
     event.type === "session.started" ||
     event.type === "session.ended" ||
     event.type === "compact.started" ||
@@ -1598,11 +1632,15 @@ const shouldQueueColdBatch = (
   return false;
 };
 
+/** A write for a replaced identity that could not be moved aside. It waits, and does not count as a failed delivery. */
+class HotWriteNotHeld extends Error {}
+
 class UploadDispatchCanceled extends Error {
   constructor(readonly paused: boolean) { super("Upload approval changed during authentication."); }
 }
 
 export class RuntimeLifecycleManager {
+  private readonly turnStarts = new Map<string, string>();
   private readonly recentDecisionPaths = new Map<string, string[]>();
   private readonly now: () => Date;
   private readonly hotWriteDebounceMs: number;
@@ -1636,6 +1674,7 @@ export class RuntimeLifecycleManager {
       const governor = this.deps.loadContinuityGovernorState();
       if (governor.paused || !governor.memoryScope.includeHotMemory) return;
       const state = this.loadQueueState();
+      this.holdForeignHotWrites(state);
       const restored = new Set<string>();
       for (const item of state.items) {
         if (item.kind !== "hot_write") continue;
@@ -1747,12 +1786,16 @@ export class RuntimeLifecycleManager {
       const event = this.hydrateEventFromPriorTurnStart(this.normalizeEvent(request, profileName));
       if(hotSyncEnabled() && !localOnlyProfile && event.workspaceId)getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName}).activate(event.runtime,event.workspaceId);
       const continuity = this.deps.loadContinuityGovernorState();
+      this.holdForeignHotWrites(state);
       if (hotSyncEnabled() && !continuity.paused) this.importQueuedHotMemory(state);
       // Apply capture policy before the event log as well as before hot storage.
       // This also covers a mode/pause change racing a native hook's status read.
       if (profile.memoryMode === "off" || profile.memoryMode === "manual" || continuity.paused) {
 	delete event.payload.taskEvidence;
-      } else if (event.payload.taskEvidence !== undefined) {
+	delete event.payload.progress;
+      }
+      if (event.payload.progress !== undefined) event.payload.progress = normalizeProgress(event.payload.progress);
+      if (event.payload.taskEvidence !== undefined) {
 	event.payload.taskEvidence = normalizeTaskEvidence(event.payload.taskEvidence);
       }
       const policy = continuity.effectivePolicy;
@@ -1855,7 +1898,7 @@ export class RuntimeLifecycleManager {
           } else {
 						if (localOnlyProfile || hotSyncEnabled()) {
 							if (!hasHotMemoryOverride(packRequest)) {
-								packRequest.hotMemorySnapshot = localOnlyProfile ? readLocalHotMemory(this.deps.paths.state, HOT_SCOPE_ALL, profile) : getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName}).read();
+								packRequest.hotMemorySnapshot = localOnlyProfile ? overlayHotWrites(readLocalHotMemory(this.deps.paths.state, HOT_SCOPE_ALL, profile), state.items, profile, () => continuity) : getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName}).read();
 							}
 							contextPack = buildLocalOnlyContextPack(event, packRequest);
 							actions.push(
@@ -2048,7 +2091,14 @@ export class RuntimeLifecycleManager {
         }
       }
 
-      if (shouldQueueHotWrite(profile.memoryMode, event)) {
+      // A turn's own start decides which requests came before it. Its later captures do not move it.
+      const turnKey = event.turnId ? JSON.stringify([profileName, event.runtime, event.workspaceId, event.sessionId, event.turnId]) : null;
+      if (turnKey && event.type === "turn.started" && !this.turnStarts.has(turnKey)) {
+        this.turnStarts.set(turnKey, event.occurredAt);
+        if (this.turnStarts.size > 500) this.turnStarts.delete(this.turnStarts.keys().next().value!);
+      }
+      const startedAt = turnKey ? this.turnStarts.get(turnKey) : undefined;
+      if (shouldQueueHotWrite(profile.memoryMode, event) && (event.type !== "turn.started" || localOnlyProfile || hotSyncEnabled())) {
         if (continuity.paused) {
           actions.push(
             this.recordAction({
@@ -2080,7 +2130,7 @@ export class RuntimeLifecycleManager {
 						const manager=getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName});
 						const scope=workspaceHotScope(event.runtime,event.workspaceId) ?? "shared";
 						const current=parseStructuredHotState(String(manager.readWorkspace(event.runtime,event.workspaceId ?? "").content ?? ""));
-						const hot=buildHotState(current,event,this.hotCheckpointLastUsed());
+						const hot=buildHotState(current,event,this.hotCheckpointLastUsed(),startedAt);
 						const checkpoints=Array.isArray(hot.continuityCheckpoints)?hot.continuityCheckpoints:[];
 						const last=checkpoints[checkpoints.length-1] as Record<string,unknown>|undefined;
 						// Each capture is a new synced record. One host Stop reports the same turn
@@ -2091,7 +2141,11 @@ export class RuntimeLifecycleManager {
 						// remember is its own record and never replaces, or is replaced by, a turn.
 						const lastTurnKey=last && typeof last.turnId === "string" ? last.turnId : event.turnId;
 						const priorSameTurn=last && lastTurnKey && event.sessionId ? (Array.isArray(current.continuityCheckpoints)?current.continuityCheckpoints:[]).map(asRecord).filter((c):c is Record<string,unknown>=>Boolean(c) && c!.sessionId === event.sessionId && c!.turnId === lastTurnKey && (c!.origin === "remember") === (last.origin === "remember") && typeof c!.id === "string" && c!.id !== event.eventId) : [];
-						const sameTurn=priorSameTurn.map(c=>String(c.id));
+						// Retire exactly the turns this capture carried on or answered (see replacedTurns), never one that only fell outside a limit.
+						const replaced=last && last.origin !== "remember" ? replacedTurns(current.continuityCheckpoints,{runtime:event.runtime,workspaceId:event.workspaceId,sessionId:event.sessionId,turnId:event.turnId,goal:asString(event.payload.goal) ?? "",summary:String(last.summary ?? ""),occurredAt:event.occurredAt,...(startedAt && event.type !== "turn.started" ? {startedAt} : {})}) : {answered:[]};
+						const replacedIds=new Set([...(replaced.carried ? [replaced.carried] : []),...replaced.answered].map(c=>c.turnId));
+						const answered=replacedIds.size ? (current.continuityCheckpoints as unknown[]).map(asRecord).filter(c=>c && isUnfinished(c) && c.runtime === event.runtime && c.sessionId === event.sessionId && replacedIds.has(typeof c.turnId === "string" ? c.turnId : null) && typeof c.id === "string" && c.id !== event.eventId).map(c=>String(c!.id)) : [];
+						const sameTurn=[...new Set([...priorSameTurn.map(c=>String(c.id)),...answered])];
 						const repeatsPrior=Boolean(last) && priorSameTurn.some(c=>String(c.goal ?? "") === String(last!.goal ?? "") && String(c.summary ?? "") === String(last!.summary ?? "") && JSON.stringify(c.evidence ?? null) === JSON.stringify(last!.evidence ?? null));
 						// An import replaces any earlier synced import in this scope (the scope is already per
 						// runtime and workspace), so repeats and new capsules never pile up large records.
@@ -2106,7 +2160,9 @@ export class RuntimeLifecycleManager {
 						if(changed && repeatsPrior && !carriesLinks) {
 							actions.push(this.recordAction({eventId:event.eventId,profileName,type:"hot_write",status:"skipped",mode:profile.memoryMode,reason:"This turn's checkpoint is already saved",queueItemId:null,details:{type:event.type,storage:"local",duplicateOf:sameTurn}}));
 						} else if(last && changed) {
-						manager.capture(scope,{id:event.eventId,runtime:event.runtime,workspaceId:event.workspaceId ?? "",occurredAt:event.occurredAt,goal:String(last.goal ?? ""),summary:String(last.summary ?? ""),sessionId:event.sessionId,turnId:typeof last.turnId === "string" ? last.turnId : event.turnId,...(last.origin === "remember" ? {origin:"remember" as const} : {}),...(supersededIds.length ? {supersedes:supersededIds} : {}),...(Array.isArray(event.payload.conflictsWith) ? {conflictsWith:event.payload.conflictsWith.filter((v):v is string=>typeof v === "string")} : {}),...(last.evidence ? {evidence:last.evidence} : {})});
+						const savedAt=manager.capture(scope,{id:event.eventId,runtime:event.runtime,workspaceId:event.workspaceId ?? "",occurredAt:typeof last.occurredAt === "string" ? last.occurredAt : event.occurredAt,goal:String(last.goal ?? ""),summary:String(last.summary ?? ""),sessionId:event.sessionId,turnId:typeof last.turnId === "string" ? last.turnId : event.turnId,...(last.origin === "remember" ? {origin:"remember" as const} : {}),...(supersededIds.length ? {supersedes:supersededIds} : {}),...(Array.isArray(event.payload.conflictsWith) ? {conflictsWith:event.payload.conflictsWith.filter((v):v is string=>typeof v === "string")} : {}),...(last.evidence ? {evidence:last.evidence} : {})},!isUnfinished(last) && last.occurredAt !== event.occurredAt);
+							// Compare later completions with the time the request was saved under, not the clock it replaced.
+							if(turnKey && event.type === "turn.started" && startedAt === event.occurredAt) this.turnStarts.set(turnKey,savedAt);
 							actions.push(this.recordAction({eventId:event.eventId,profileName,type:"hot_write",status:"completed",mode:profile.memoryMode,reason:"Saved hot memory on this machine; cloud sync pending",queueItemId:null,details:{type:event.type,storage:"local"}}));
 						}
 					} else {
@@ -2126,14 +2182,14 @@ export class RuntimeLifecycleManager {
 					let pending: Extract<RuntimeQueueItem, {kind:"hot_write"}> | undefined;
 					for (const item of state.items) {
 						if (item.kind !== "hot_write" || item.profileName !== event.profileName ||
-							item.payload.scope !== scope || item.workspaceId !== event.workspaceId) continue;
+							item.payload.scope !== scope || item.workspaceId !== event.workspaceId || this.foreignHotWrite(item, profile)) continue;
 						if (!localOnlyProfile || !pending || !newerHotSnapshot(pending.payload.hotState, item.payload.hotState))
 							pending = item;
 					}
 					// A delayed retry may predate a successor already committed to disk.
 					const base = pending && !(localOnlyProfile && pending.attempts > 0 && newerHotSnapshot(currentHot, pending.payload.hotState))
 						? pending.payload.hotState : currentHot;
-					const hotState = buildHotState(base, event, this.hotCheckpointLastUsed());
+					const hotState = buildHotState(base, event, this.hotCheckpointLastUsed(), startedAt);
 					// Event time is supplied by the host and may go backwards. Keep
 					// local snapshot updates ordered even when a late event needs a
 					// retry. Each checkpoint still carries its actual occurrence time.
@@ -2143,8 +2199,18 @@ export class RuntimeLifecycleManager {
 							hotState.updatedAt = new Date(prior + 1).toISOString();
 					}
 					const queued = this.enqueueHotWrite(state, event, hotState, {
-						immediate: event.type === "compact.started" || event.type === "compact.completed",
+						identityScope: captureScope(profile, event.workspaceId ?? ""),
+						immediate: event.type === "compact.started" || event.type === "compact.completed" || event.type === "turn.started" || event.payload.checkpointOnly === true,
 					});
+					// A usage limit can follow at once, and the next tool may open within the debounce window.
+					// An older write already in flight would land on top, so then this one waits its turn.
+					if (localOnlyProfile && (event.type === "turn.started" || event.payload.checkpointOnly === true) &&
+						!state.items.some(item => item.key === queued.key && this.claimedQueueItems.has(item.id))) {
+						try {
+							await this.processQueueItem(queued);
+							state.items = state.items.filter(item => item !== queued);
+						} catch { /* The durable queue entry is retried. */ }
+					}
 					actions.push(
 						this.recordAction({
 							eventId: event.eventId,
@@ -2747,14 +2813,44 @@ export class RuntimeLifecycleManager {
     }
   }
 
+  /**
+   * A profile name can be given a new key or service while a local write is still queued. That
+   * write belongs to the old identity: keep it on disk, but never deliver it to the new one.
+   */
+  private foreignHotWrite(item: RuntimeQueueItem, profile: RuntimeLifecycleProfile | null = this.queueProfile(item.profileName)): boolean {
+    return item.kind === "hot_write" && Boolean(item.identityScope) && Boolean(profile) && captureScope(profile!, item.workspaceId ?? "") !== item.identityScope;
+  }
+
+  private holdHotWrite(item: RuntimeQueueItem): void {
+    const name = "held-hot-" + createHash("sha256").update(JSON.stringify(item)).digest("hex") + ".json";
+    writeDurableJsonFile(path.join(this.deps.paths.state, name), item);
+    this.recordAction({ eventId: item.eventId, profileName: item.profileName, type: "hot_write", status: "skipped", mode: this.queueProfile(item.profileName)?.memoryMode ?? "off", queueItemId: item.id,
+      reason: "Held a queued memory write locally because this profile's identity or service changed.", details: { file: name } });
+  }
+
+  private holdForeignHotWrites(state: RuntimeQueueState): void {
+    const held = new Set<string>();
+    for (const item of state.items) {
+      if (this.claimedQueueItems.has(item.id) || !this.foreignHotWrite(item)) continue;
+      // If it cannot be moved aside it stays queued, and every use of the queue skips it.
+      try { this.holdHotWrite(item); held.add(item.id); }
+      catch { this.deps.writeLog("hot_write_hold_failed", { queueItemId: item.id }); }
+    }
+    if (!held.size) return;
+    state.items = state.items.filter(item => !held.has(item.id));
+    this.saveQueueState(state);
+  }
+
   private importQueuedHotMemory(state: RuntimeQueueState): void {
+    this.holdForeignHotWrites(state);
     const imported = new Set<string>();
     const errors = new Map<ReturnType<typeof getHotSyncManager>, string | null>();
     for (const item of state.items) {
-      if (item.kind !== "hot_write" || this.claimedQueueItems.has(item.id)) continue;
+      if (item.kind !== "hot_write" || this.claimedQueueItems.has(item.id) || this.foreignHotWrite(item)) continue;
       try {
 				const { profile, secret } = this.resolveProfile(item.profileName);
-				if (isLocalOnlyRuntimeProfile(profile)) continue;
+				// Check the profile this import will use, not an earlier read of it.
+				if (isLocalOnlyRuntimeProfile(profile) || this.foreignHotWrite(item, profile)) continue;
 				const manager = getHotSyncManager({ stateDir: this.deps.paths.state, origin: profile.apiBase, npub: profile.npub, nsec: secret.nsec, profileName: item.profileName });
 				if (!errors.has(manager)) errors.set(manager, null);
 				try {
@@ -3374,27 +3470,29 @@ export class RuntimeLifecycleManager {
     state: RuntimeQueueState,
     event: RuntimeLifecycleEvent,
     hotState: Record<string, unknown>,
-    options: { immediate?: boolean } = {}
+    options: { immediate?: boolean; identityScope?: string } = {}
   ): Extract<RuntimeQueueItem, { kind: "hot_write" }> {
     // Independent workspaces must not coalesce into the same pending write.
     const scope = event.runtime || undefined;
     const key = `hot:${event.profileName}:${workspaceHotScope(scope, event.workspaceId) || "global"}`;
     const now = this.now();
     const dueAt = options.immediate ? now.toISOString() : new Date(now.getTime() + this.hotWriteDebounceMs).toISOString();
+    const ours = (item: Extract<RuntimeQueueItem, { kind: "hot_write" }>): boolean => !item.identityScope || !options.identityScope || item.identityScope === options.identityScope;
     // Replace only unclaimed work. Leave an in-flight snapshot untouched.
     const existing = state.items.slice().reverse().find(
-      (item): item is Extract<RuntimeQueueItem, { kind: "hot_write" }> => item.kind === "hot_write" && item.key === key && !this.claimedQueueItems.has(item.id)
+      (item): item is Extract<RuntimeQueueItem, { kind: "hot_write" }> => item.kind === "hot_write" && item.key === key && !this.claimedQueueItems.has(item.id) && ours(item)
     );
     if (existing) {
       existing.eventId = event.eventId;
       existing.sessionId = event.sessionId;
       existing.workspaceId = event.workspaceId;
       existing.availableAt = dueAt;
+      existing.identityScope = options.identityScope;
       existing.payload.hotState = hotState;
       existing.payload.scope = scope;
       // The new snapshot incorporates the latest queued state. An older
       // unclaimed retry for this same key must never overwrite it later.
-      state.items = state.items.filter(item => item.kind !== "hot_write" || item.key !== key || this.claimedQueueItems.has(item.id));
+      state.items = state.items.filter(item => item.kind !== "hot_write" || item.key !== key || this.claimedQueueItems.has(item.id) || !ours(item));
       state.items.push(existing);
       return existing;
     }
@@ -3402,6 +3500,7 @@ export class RuntimeLifecycleManager {
       id: randomUUID(),
       key,
       kind: "hot_write",
+      identityScope: options.identityScope,
       profileName: event.profileName,
       eventId: event.eventId,
       sessionId: event.sessionId,
@@ -3545,6 +3644,11 @@ export class RuntimeLifecycleManager {
       if (!force && Date.parse(item.availableAt) > now) { pending.push(item); continue; }
       if (waiting(item)) { keepUnsent(item); continue; }
       if (this.deps.loadContinuityGovernorState().paused) { remaining.push(item); continue; }
+      if (this.foreignHotWrite(item)) {
+	// It is never delivered, so failing to move it aside must not use up its retries either.
+	try { this.holdHotWrite(item); } catch { remaining.push(item); }
+	continue;
+      }
       if (item.kind !== "hot_write" && !item.identityScope) {
 	// Pre-upgrade retries contain a mutable profile name only. Preserve
 	// them locally before removing them from the outgoing queue. A crash
@@ -3682,6 +3786,10 @@ export class RuntimeLifecycleManager {
           this.markFailure(reason);
           continue;
         }
+        if (error instanceof HotWriteNotHeld) {
+          remaining.push({ ...item, availableAt: new Date(this.now().getTime() + 60_000).toISOString() });
+          continue;
+        }
         const attempts = item.attempts + 1;
         if (item.kind === "cold_batch" && isUnknownOrForeignContextPackError(message)) {
           if (restoreFailure(item)) {
@@ -3797,6 +3905,11 @@ export class RuntimeLifecycleManager {
 
   private async processQueueItem(item: RuntimeQueueItem, restoring = false, retry?: UploadRetry): Promise<Record<string, unknown> | null | "awaiting_funds"> {
     const { profile, secret } = this.resolveProfile(item.profileName);
+    // The profile can change after the worker claimed this write. A failure to hold it is retried.
+    if (this.foreignHotWrite(item, profile)) {
+      try { this.holdHotWrite(item); } catch { throw new HotWriteNotHeld(); }
+      return null;
+    }
     if (item.kind === "hot_write" && isLocalOnlyRuntimeProfile(profile)) {
       const partition = workspaceHotScope(item.payload.scope, item.workspaceId);
       const content = JSON.stringify(item.payload.hotState, null, 2);

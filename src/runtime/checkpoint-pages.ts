@@ -22,7 +22,7 @@ const storeFile = (runtimeHome: string, host: string): string =>
 // Keyed by content, not only by workspace: a second session, or a later prompt
 // that selects different checkpoints, must not replace pages an agent is still
 // reading under an earlier key.
-const checkpointPageKey = (workspaceId: string, pages: string[]): string =>
+export const checkpointPageKey = (workspaceId: string, pages: string[]): string =>
   createHash("sha256").update(JSON.stringify([workspaceId, pages])).digest("hex").slice(0, 12);
 
 /** Split on line boundaries; a single over-long line is cut at the page size. */

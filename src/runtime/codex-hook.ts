@@ -485,6 +485,8 @@ export const runOnlyBotsCodexHookCli = async (
       sessionId,
       turnId: turnState.turnId,
       goal: turnState.prompt,
+      transcriptPath: pickString(payload, ["transcript_path", "transcriptPath", "conversation_path", "conversationPath"]),
+      since: turnState.lastContextReadAt,
       toolName,
       toolInput: record.tool_input ?? record.toolInput,
       toolResponse: record.tool_response ?? record.toolResponse ?? record.tool_output ?? record.toolOutput ?? record.error,

@@ -26,8 +26,9 @@ const env = { PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`, TMP
 	XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'), XDG_CACHE_HOME: path.join(root, 'cache'),
 	CROSSHEAD_HOME: home, ONLYBOTS_HOME: home,
 	CLAUDE_CONFIG_DIR: claudeHome, CLAUDE_CODE_HOME: claudeHome, CODEX_HOME: codexHome,
-	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1',
+	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', CLAUDE_CODE_MAX_RETRIES: '0',
 	ANTHROPIC_API_KEY: 'fixture-only', ANTHROPIC_AUTH_TOKEN: 'fixture-only', FIXTURE_API_KEY: 'fixture-only' };
+let partialCalls = 0;
 let stage = 'capture', requests = [], cleanup = async () => {};
 const publicInstall=process.env.CROSSHEAD_TEST_INSTALL_SOURCE==='public';
 const historyReplay=process.argv.includes('--memory-history');
@@ -40,6 +41,14 @@ const server = createServer(async (req, res) => {
 	let raw = ''; for await (const chunk of req) raw += chunk;
 	const body = JSON.parse(raw || '{}'); requests.push({ stage, path: req.url, body });
 	if (req.url.includes('count_tokens')) { res.setHeader('Content-Type', 'application/json'); res.end('{"input_tokens":200}'); return; }
+	const partial = stage === 'partial-claude' && req.url.includes('messages') && body.tools?.length ? ++partialCalls : 0;
+	if (stage.startsWith('limit') || partial > 1) {
+		// What each provider sends when a plan's usage limit is reached.
+		const reset = Math.floor(Date.now() / 1000) + 7200;
+		res.writeHead(429, { 'Content-Type': 'application/json', 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-reset': String(reset), 'x-should-retry': 'false' });
+		res.end(JSON.stringify(req.url.includes('messages') ? { type: 'error', error: { type: 'rate_limit_error', message: 'Usage limit reached.' } }
+			: { error: { type: 'usage_limit_reached', message: 'Usage limit reached.', plan_type: 'plus', resets_at: reset, resets_in_seconds: 7200 } })); return;
+	}
 	const text = stage === 'capture' ? finding : `Continue transport validation. Fixture stage ${stage}.`;
 	const emit = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 	if (req.url.includes('messages')) {
@@ -50,7 +59,12 @@ const server = createServer(async (req, res) => {
 		emit('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
 		emit('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } });
 		emit('content_block_stop', { type: 'content_block_stop', index: 0 });
-		emit('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 60 } });
+		if (partial) {
+			emit('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_fixture', name: 'Write', input: {} } });
+			emit('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ file_path: path.join(project, 'partial-edit.txt'), content: 'partial' }) } });
+			emit('content_block_stop', { type: 'content_block_stop', index: 1 });
+		}
+		emit('message_delta', { type: 'message_delta', delta: { stop_reason: partial ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 60 } });
 		emit('message_stop', { type: 'message_stop' }); res.end(); return;
 	}
 	const item = { id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
@@ -70,13 +84,13 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 env.ANTHROPIC_BASE_URL = base;
-const run = async (name, binary, args, cwd = project) => {
+const run = async (name, binary, args, cwd = project, expected = 0) => {
 	const child = spawn(binary, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
 	let stdout = '', stderr = ''; child.stdout.on('data', data => stdout += data); child.stderr.on('data', data => stderr += data);
 	const timer = setTimeout(() => child.kill('SIGKILL'), 90000);
 	const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); }).finally(() => clearTimeout(timer));
 	writeFileSync(path.join(output, `${name}.log`), `${stdout}\nSTDERR:\n${stderr}`);
-	assert.equal(code, 0, `${name} exited ${code}; inspect ${output}/${name}.log`); return stdout;
+	assert.equal(code === 0, expected === 0, `${name} exited ${code}; inspect ${output}/${name}.log`); return stdout;
 };
 const results = { platform: process.platform, checks: [], fixture: true };
 let primaryFailure = null;
@@ -148,14 +162,42 @@ try {
 	}
 	assert(requests.some(r => r.stage === 'capture' && JSON.stringify(r.body).includes('Crosshead hooks automatically capture')), 'Claude did not load installed hooks');
 	results.checks.push('real Claude host loaded installed hooks', historyReplay ? 'assistant finding captured locally' : 'assistant finding captured durably while hosted service unavailable');
-	await cleanup(); stage = 'cross';
+	await cleanup();
+	const preview = JSON.parse(await run('inspect-before-codex', process.execPath, [cli, 'inspect', '--home', home, '--host', 'codex', '--prompt', 'Continue the duration investigation.', '--json']));
+	assert(preview.nextSession.includes(marker), 'crosshead inspect did not show the saved finding');
+	stage = 'cross';
 	await run('codex-fresh', path.join(home, 'bin/codex'), ['exec', '--skip-git-repo-check', '--dangerously-bypass-hook-trust', '--sandbox', 'read-only', '--json', 'Continue the duration investigation.']);
 	assert(requests.some(r => r.stage === 'cross' && JSON.stringify(r.body).includes(marker)), 'Fresh Codex did not receive Claude finding');
-	results.checks.push('real fresh Codex receives Claude finding through installed hooks');
+	assert(requests.some(r => r.stage === 'cross' && JSON.stringify(r.body).includes(JSON.stringify(preview.nextSession).slice(1, -1))), 'Codex received different saved work than crosshead inspect showed');
+	results.checks.push('real fresh Codex receives Claude finding through installed hooks', 'crosshead inspect showed exactly the saved work Codex received');
 	await cleanup(); stage = 'fresh';
 	await run('claude-fresh', path.join(home, 'bin/claude'), ['-p', 'Recall the duration encoding boundary decisions.', '--model', 'claude-fixture', '--tools', '', '--output-format', 'json']);
 	assert(requests.some(r => r.stage === 'fresh' && JSON.stringify(r.body).includes(marker)), 'Fresh Claude session did not receive prior finding');
 	results.checks.push('fresh Claude session after daemon restart recalls finding');
+	// A usage limit ends the turn with no final response. The other tool must still get the request.
+	const claudeArgs = prompt => ['-p', prompt, '--model', 'claude-fixture', '--tools', '', '--output-format', 'json'];
+	const codexArgs = prompt => ['exec', '--skip-git-repo-check', '--dangerously-bypass-hook-trust', '--sandbox', 'read-only', '--json', prompt];
+	for (const [from, to, unfinished] of [['claude', 'codex', 'limit-fixture-3316'], ['codex', 'claude', 'limit-fixture-5527']]) {
+		const args = { claude: claudeArgs, codex: codexArgs };
+		stage = `limit-${from}`;
+		await run(`${from}-limit`, path.join(home, 'bin', from), args[from](`Add the ${unfinished} transport check.`), project, 1);
+		stage = `after-limit-${from}`;
+		await run(`${to}-after-${from}-limit`, path.join(home, 'bin', to), args[to]('Keep going.'));
+		assert(requests.some(r => r.stage === stage && JSON.stringify(r.body).includes(unfinished)), `${to} did not receive the request ${from} could not finish`);
+		results.checks.push(`${to} receives the request ${from} left at a usage limit`);
+	}
+	if (!historyReplay) {
+		// The limit arrives after one note and one edit. Both must reach the other tool, and inspect must show them.
+		stage = 'partial-claude';
+		await run('claude-partial', path.join(home, 'bin', 'claude'), ['-p', 'Write the limit-fixture-7741 file.', '--model', 'claude-fixture', '--tools', 'Write', '--permission-mode', 'acceptEdits', '--output-format', 'json'], project, 1);
+		const partial = JSON.parse(await run('inspect-partial', process.execPath, [cli, 'inspect', '--home', home, '--host', 'codex', '--prompt', 'Keep going.', '--json']));
+		stage = 'after-partial';
+		await run('codex-after-partial', path.join(home, 'bin', 'codex'), codexArgs('Keep going.'));
+		const received = requests.filter(r => r.stage === stage).map(r => JSON.stringify(r.body)).join('\n');
+		for (const expected of ['limit-fixture-7741', 'Fixture stage partial-claude', 'partial-edit.txt']) assert(received.includes(expected), `Codex did not receive ${expected} from the interrupted turn`);
+		assert(received.includes(JSON.stringify(partial.nextSession).slice(1, -1)), 'Codex received different unfinished work than crosshead inspect showed');
+		results.checks.push('codex receives the notes and edits claude saved before a usage limit, as crosshead inspect showed');
+	}
 	if(historyReplay) {
 		const { runHistory } = await import('./smoke-memory-history.mjs');
 		results.history = await runHistory({ client, fromInstalled, project, home, output, run, cleanup, cli,

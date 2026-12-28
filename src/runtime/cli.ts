@@ -25,6 +25,7 @@ import { profileFromCli, profileHelpLines } from "./cli/profile";
 import { lessonFromCli, lessonHelpLine } from "./cli/lesson";
 import { decideFromCli, decideHelpLine } from "./cli/decide";
 import { rememberFromCli, rememberHelpLine } from "./cli/remember";
+import { inspectFromCli, inspectHelpLine } from "./cli/inspect";
 import { memoryFromCli, workspaceFromCli } from "./cli/memory";
 import { messagesFromCli } from "./cli/messages";
 import { publicFromCli } from "./cli/public";
@@ -91,6 +92,14 @@ const renderOnlyBotsCtlCliError = (
 
 const generalHelpLines = (): string[] => [
 		"Crosshead CLI (crosshead; aliases: xhd, onlybotsctl)",
+		"",
+		"Start here:",
+		"  crosshead quickstart   Connect a project",
+		"  crosshead inspect      See what is saved, and what your next session will receive",
+		"  crosshead doctor       Find setup problems",
+		"",
+		"All commands (add --help to one for details):",
+		inspectHelpLine,
 		"crosshead install [--home <path>] [--channel stable|beta|canary]",
 		"crosshead install hermes [--home <path>] [--hermes-home <path>] [--hermes-bin <path>] [--profile <name>]",
 		"crosshead install opencode [--home <path>] [--opencode-home <path>] [--profile <name>]",
@@ -243,6 +252,11 @@ const OWN_HELP = new Set(["decide", "lesson", "team", "deal", "verify", "profile
 const NO_HELP = new Set(["host-hook", "checkpoint-page"]);
 
 const HELP_NOTES: Record<string, string[]> = {
+	inspect: [
+		"Shows this project's recent sessions, saved decisions, and the saved work its next session will receive.",
+		"Reads saved memory and git status on this computer. It needs no account and changes no files.",
+		"What a session receives depends on its first prompt. Pass --prompt to see it for a different one.",
+	],
 	uninstall: [
 		"Without a host name, uninstall stops the runtime and permanently deletes its home (~/.crosshead by default): local memory, profiles and their private keys.",
 		"Deleting synced memory needs that private key, so ask for the deletion first. With a host name, only that host's integration is removed.",
@@ -443,6 +457,9 @@ export const runOnlyBotsCtlCli = async (
 			break;
 		case "lesson":
 			output = await lessonFromCli(rest);
+			break;
+		case "inspect":
+			output = await inspectFromCli(rest);
 			break;
 		case "decide":
 			output = await decideFromCli(rest);

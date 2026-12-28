@@ -2,6 +2,7 @@ import { LocalRuntimeClient } from "../local-client";
 import { HOT_SCOPE_ALL } from "../../protocol/memory";
 import { searchHotCheckpoints } from "../hot-continuity";
 import { isLocalOnlyRuntimeProfile, readLocalHotMemory } from "../local-hot-memory";
+import { withQueuedHotWrites } from "../local-hot-queue";
 import { loadProfile, resolveRuntimePaths } from "../runtime-persistence";
 import { workspaceDirectoryPath } from "../workspace-identity";
 import { isRuntimeProfileName } from "../runtime-env";
@@ -162,7 +163,7 @@ export const memoryFromCli = async (argv: string[]): Promise<string> => {
 			// For hosted profiles the attached daemon owns the sync policy. A separate
 			// route keeps older daemons from treating this as an ordinary hosted read.
 			const hot = isLocalOnlyRuntimeProfile(profile)
-				? readLocalHotMemory(paths.state, HOT_SCOPE_ALL, profile)
+				? withQueuedHotWrites(readLocalHotMemory(paths.state, HOT_SCOPE_ALL, profile), paths, profile)
 				: await new LocalRuntimeClient({ home: paths.home }).readProfileLocalHotMemory(profileName);
 			const continuityCheckpoints = workspaceHotCheckpointBodies(hot, workspaceId);
 			const results = searchHotCheckpoints({ continuityCheckpoints }, query, topK || 10, workspaceId);

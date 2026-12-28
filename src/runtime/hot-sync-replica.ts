@@ -1,4 +1,4 @@
-import { PROTECTED_SAVES, PROTECTED_SAVES_TOTAL } from "./hot-continuity";
+import { PROTECTED_SAVES, PROTECTED_SAVES_TOTAL, isRequestOnly, isUnfinished, protectedRequests } from "./hot-continuity";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
@@ -12,6 +12,7 @@ export interface HotSyncTransport {
 	reset(snapshot: HotSyncSnapshot): Promise<HotSyncSnapshot>;
 }
 export const HOT_SYNC_LOCAL_BYTES = 64 * 1024 * 1024;
+const REQUEST_WIRE_BYTES = 112 * 1024;
 export const hotSyncTenantDirectory = (stateDir: string, origin: string, npub: string): string => path.join(stateDir, "hot-sync", createHash("sha256").update(JSON.stringify([origin, npub])).digest("hex"));
 /** One quota covers snapshots, outboxes and profile/workspace metadata. */
 export function writeHotSyncState(file: string, value: unknown): void {
@@ -63,7 +64,7 @@ export function retainHotSync(document: HotSyncDocument, requiredIds: Set<string
 	// Deterministic (no device-local use), so every device retains the same set.
 	const visible = (c: HotSyncCheckpoint) => !supersededIds.has(c.id) && !conflictIds.has(c.id) && !c.conflictOf;
 	const byRecency = (a: HotSyncCheckpoint, b: HotSyncCheckpoint) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt) || a.id.localeCompare(b.id);
-	const newestId = document.checkpoints.filter(visible).sort(byRecency)[0]?.id;
+	const newestId = document.checkpoints.filter(c => visible(c) && !isRequestOnly(c)).sort(byRecency)[0]?.id;
 	const savesByWorkspace = new Map<string, HotSyncCheckpoint[]>();
 	for (const c of document.checkpoints.filter(c => c.origin === "remember" && visible(c))
 		.sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt) || a.id.localeCompare(b.id)))
@@ -75,15 +76,25 @@ export function retainHotSync(document: HotSyncDocument, requiredIds: Set<string
 		protectedChars += size(c);
 		protectedIds.add(c.id);
 	}
+	// The latest unanswered requests sit beside the findings, outside their limits. Older ones are dropped.
+	const requests = protectedRequests(document.checkpoints.filter(visible));
 	let chars = 0;
 	const checkpoints: HotSyncCheckpoint[] = [];
-	for (const c of [...document.checkpoints].sort((a, b) => Number(required(b)) - Number(required(a)) ||
+	for (const c of document.checkpoints.filter(c => !requests.includes(c) && (required(c) || !visible(c) || !isRequestOnly(c))).sort((a, b) => Number(required(b)) - Number(required(a)) ||
 		Number(supersededIds.has(a.id)) - Number(supersededIds.has(b.id)) || Number(b.id === newestId) - Number(a.id === newestId) ||
 		Number(protectedIds.has(b.id)) - Number(protectedIds.has(a.id)) ||
 		Date.parse(b.occurredAt) - Date.parse(a.occurredAt) || a.id.localeCompare(b.id))) {
 		if (checkpoints.length === 12 || chars + size(c) > 30000)
 			continue;
 		chars += size(c);
+		checkpoints.push(c);
+	}
+	// Findings come first here too: requests must leave the signed document within its size on the wire.
+	let bytes = Buffer.byteLength(JSON.stringify(checkpoints));
+	for (const c of requests) {
+		const more = Buffer.byteLength(JSON.stringify(c));
+		if (bytes + more > REQUEST_WIRE_BYTES) continue;
+		bytes += more;
 		checkpoints.push(c);
 	}
 	checkpoints.sort((a, b) => a.id.localeCompare(b.id));
@@ -168,22 +179,52 @@ export class HotSyncReplica {
 			this.cached.inspection = inspection;
 		return structuredClone(inspection);
 	}
-	capture(checkpoint: HotSyncCheckpoint): void {
+	/**
+	 * A turn saves its request and then its progress, each replacing the last. One that was never
+	 * uploaded need not be: drop it, and let its replacement retire whatever it had replaced.
+	 */
+	private replaceUnsent(r: RecordState, next: HotSyncCheckpoint): { pending: HotSyncEnvelope[]; next: HotSyncCheckpoint } {
+		const unchanged = { pending: r.pending, next };
+		if (isDecisionScope(this.config.scope) || !next.sessionId || next.origin === "remember" || next.conflictOf || next.conflictsWith?.length || !next.supersedes?.length) return unchanged;
+		const replaced = r.pending.filter(({ document: { checkpoints: [c] } }) => c && next.supersedes!.includes(c.id) && c.sessionId === next.sessionId && c.runtime === next.runtime &&
+			c.workspaceId === next.workspaceId && c.origin !== "remember" && !c.conflictOf && !c.conflictsWith?.length && (c.turnId === next.turnId || isUnfinished(c)));
+		const supersedes = [...new Set([...next.supersedes, ...replaced.flatMap(e => e.document.checkpoints[0]!.supersedes ?? [])])];
+		if (!replaced.length || supersedes.length > 256) return unchanged;
+		return { pending: r.pending.filter(e => !replaced.includes(e)), next: { ...next, supersedes } };
+	}
+	/**
+	 * Another device's clock may run a little ahead. A request typed now still comes after the
+	 * requests already here and after this session's own work, and a turn's later captures after its request.
+	 */
+	private inOrder(r: RecordState, next: HotSyncCheckpoint): HotSyncCheckpoint {
+		if (isDecisionScope(this.config.scope) || next.origin === "remember" || next.conflictOf || !next.sessionId) return next;
+		const own = Date.parse(next.occurredAt), here = [...r.base.document.checkpoints, ...r.pending.flatMap(e => e.document.checkpoints)];
+		// A turn's first record is its request, even when "continue" already gave it earlier work.
+		const request = isUnfinished(next) && !here.some(c => c.sessionId === next.sessionId && c.runtime === next.runtime && c.turnId === next.turnId && c.origin !== "remember");
+		const seen = Math.max(0, ...here.filter(c => c.origin !== "remember" &&
+			(c.sessionId === next.sessionId && c.runtime === next.runtime && (request || c.turnId === next.turnId && isUnfinished(c)) || request && isRequestOnly(c))).map(c => Date.parse(c.occurredAt) || 0));
+		return seen >= own && seen - own < 86_400_000 ? { ...next, occurredAt: new Date(seen + 1).toISOString() } : next;
+	}
+	/** Returns the time it was saved under, which can differ slightly from the one given (see inOrder) unless `keepTime` is set. */
+	capture(checkpoint: HotSyncCheckpoint, keepTime = false): string {
 		const r = this.load();
 		if (r.pendingReset)
 			throw new Error("Hot-memory reset is pending; retry capture after reset");
 		const captureBytes = (c: HotSyncCheckpoint) => canonicalHotSync({ ...c, id: c.conflictOf ?? c.id, conflictOf: undefined, sequence: undefined });
 		if ([...r.base.document.checkpoints, ...r.pending.flatMap(e => e.document.checkpoints)].some(c => captureBytes(c) === captureBytes(checkpoint)))
-			return;
+			return checkpoint.occurredAt;
 		const sequence = Math.max(r.base.document.seen?.[checkpoint.deviceId] ?? 0, ...r.pending.map(e => e.document.seen?.[checkpoint.deviceId] ?? 0)) + 1;
-		const record = { ...checkpoint, sequence };
+		const { pending, next: replacement } = this.replaceUnsent(r, checkpoint);
+		const next = keepTime ? replacement : this.inOrder(r, replacement);
+		const record = { ...next, sequence };
 		if (checkpoint.goal.length + checkpoint.summary.length + JSON.stringify(checkpoint.evidence ?? "").length > 30000)
 			throw new Error("Checkpoint exceeds the hot-memory budget");
 		const envelope = signHotSync({ ...this.empty(), epoch: r.base.document.epoch, seen: { [checkpoint.deviceId]: sequence }, checkpoints: [record] }, this.config.nsec);
 		// Verify the eventual single-record view fits too, before acknowledging capture.
 		const current = isDecisionScope(this.config.scope) ? this.inspect().local.document : r.base.document;
 		signHotSync(retainHotSync(appendCheckpoint(current, record)), this.config.nsec);
-		this.save({ ...r, pending: [...r.pending, envelope] });
+		this.save({ ...r, pending: [...pending, envelope] });
+		return next.occurredAt;
 	}
 	resetLocally(): void {
 		const r = this.load();
@@ -232,7 +273,8 @@ export class HotSyncReplica {
 			const batch = r.pending.slice(0, 1);
 			for (const envelope of batch) {
 				const checkpoint = envelope.document.checkpoints[0]!;
-				merged = retainHotSync(appendCheckpoint(merged, checkpoint), new Set([checkpoint.conflictOf ?? checkpoint.id]));
+				// A late request that newer ones have replaced is acknowledged and dropped. Requiring it would evict a finding.
+				merged = retainHotSync(appendCheckpoint(merged, checkpoint), isRequestOnly(checkpoint) && !checkpoint.conflictOf ? new Set() : new Set([checkpoint.conflictOf ?? checkpoint.id]));
 			}
 			const content = signHotSync(merged, c.nsec);
 			let accepted = remote;
