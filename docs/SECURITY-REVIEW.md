@@ -72,7 +72,8 @@ from it is in scope.
    once no host hook has run for a minute, even if turns are open. Between those
    steps the unpacked files are protected only by the private runtime home, like
    the installed release itself. A marker with the updater's PID holds new hooks
-   back while the daemon restarts; dead or overdue markers are ignored. In `manual` mode, the operator supplies
+   back while the release is installed and the daemon restarts; dead or overdue
+   markers are ignored. In `manual` mode, the operator supplies
    a trusted SHA-256 from an independent channel. Both paths validate archive
    entries and run `npm ci --omit=dev --ignore-scripts` with install scripts
    disabled. Remote verification and download failures do not prevent host

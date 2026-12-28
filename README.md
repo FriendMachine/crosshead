@@ -157,7 +157,8 @@ checks for a new release about once an hour and downloads it in the background
 while your agents work. It switches to the new release once no host hook has run
 for a minute, which briefly restarts the daemon. Open sessions and
 unfinished turns do not hold it back: their next hook uses the new release, and a
-hook that starts during the restart waits for it. Without a running daemon, a
+hook that starts during the switch waits for it. If the new release does not
+start, the previous one is restored; settings you edited meanwhile are kept. Without a running daemon, a
 managed host launch does the check instead. A daemon that runs the
 organizational worker is never updated automatically.
 Failed checks are retried after 30 minutes, and the last outcome is recorded

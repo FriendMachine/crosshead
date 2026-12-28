@@ -45,21 +45,29 @@ afterEach(() => {
 	rmSync(root, { recursive: true, force: true });
 });
 
-it("switches releases under an open turn, without failing hooks that start during the restart", async () => {
+it("switches releases under an open turn, and undoes a switch whose daemon does not start", async () => {
 	const { maintainRuntimeWhenIdle } = await import("../../src/runtime/runtime-auto-update");
-	const { applyStagedRuntimeRelease } = await import("../../src/runtime/local-runtime");
+	const { applyStagedRuntimeRelease, stageDownloadedRuntimeRelease, stagedRuntimeReleaseExists } = await import("../../src/runtime/local-runtime");
 	const marker = path.join(home, "state", "release-switch.json");
 	const staged = path.join(home, "lib", "runtime", ".staged");
-	let stuck = true;
+	const launcher = () => readFileSync(path.join(home, "bin", "crosshead"), "utf8");
+	const phase = () => { try { return JSON.parse(readFileSync(marker, "utf8")).phase; } catch { return null; } };
+	let hookRunning = true, broken = true, ahead = 61_000;
 	const deps = {
 		inspect: async () => ({ installed: current, available: next, sha256: "b".repeat(64) }),
 		verify: async () => {},
-		stage: vi.fn(async () => unpack(path.join(staged, next), "0.8.2")),
+		download: vi.fn(async () => {
+			const release = path.join(home, "lib", "runtime", ".downloaded", next);
+			unpack(release, "0.8.2");
+			if (broken) writeFileSync(path.join(release, "dist", "runtime", "daemon.js"), "process.exit(1);");
+		}),
+		stage: stageDownloadedRuntimeRelease,
+		staged: stagedRuntimeReleaseExists,
 		update: applyStagedRuntimeRelease,
 		alive: (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } },
-		// While stuck, a hook appears to start just after the launchers changed.
-		hooksRunning: () => stuck && readFileSync(path.join(home, "bin", "crosshead"), "utf8").includes(next),
-		now: () => Date.now() + 61_000,
+		// At first, a hook got in just before the marker that holds new ones back.
+		hooksRunning: () => hookRunning && existsSync(marker),
+		now: () => Date.now() + ahead,
 	};
 	// Like the daemon, try again while the prompt's own writes are still queued.
 	const update = async () => {
@@ -74,17 +82,33 @@ it("switches releases under an open turn, without failing hooks that start durin
 	expect(command(before.pid)).toContain(current);
 	expect((await hook("UserPromptSubmit", "open", { prompt: "How many items does a batch hold?" })).code).toBe(0);
 
-	// A hook that never finishes calls the switch off after the files changed: the old release must be back.
 	expect(await update()).toContain("called off");
 	expect(daemon().pid).toBe(before.pid);
-	expect(readFileSync(path.join(home, "bin", "crosshead"), "utf8")).toContain(current);
-	expect(JSON.parse(readFileSync(path.join(home, "state", "installed-release.json"), "utf8")).releaseId).toBe(current);
+	expect(launcher()).toContain(current);
 	expect(existsSync(path.join(staged, next))).toBe(true);
 
-	stuck = false;
+	// The new daemon exits at once. Everything goes back, except what the user changed meanwhile.
+	hookRunning = false;
+	const settings = [path.join(project, ".claude", "settings.json"), path.join(project, ".claude", "settings.local.json"), path.join(root, ".claude", "settings.json")].filter(existsSync);
+	expect(settings.length).toBeGreaterThan(0);
+	const edit = setInterval(() => {
+		if (phase() !== "restarting") return;
+		clearInterval(edit);
+		for (const file of settings) writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), userEdit: true }));
+	}, 1);
+	try { expect(await update()).toContain("automatic update failed"); }
+	finally { clearInterval(edit); }
+	for (const file of settings) expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ userEdit: true, hooks: expect.anything() });
+	expect(launcher()).toContain(current);
+	expect(JSON.parse(readFileSync(path.join(home, "state", "installed-release.json"), "utf8")).releaseId).toBe(current);
+	expect(command(daemon().pid)).toContain(current);
+	expect([existsSync(marker), existsSync(staged)]).toEqual([false, false]);
+
+	broken = false;
+	ahead += 31 * 60_000;
 	const during: ReturnType<typeof hook>[] = [];
 	const watch = setInterval(() => {
-		if (during.length < 3 && existsSync(marker)) during.push(hook("UserPromptSubmit", `during-${during.length}`, { prompt: "What is next?" }));
+		if (during.length < 3 && phase()) during.push(hook("UserPromptSubmit", `during-${during.length}`, { prompt: "What is next?" }));
 	}, 2);
 	try { expect(await update()).toContain("automatically updated to 0.8.2"); }
 	finally { clearInterval(watch); }
@@ -93,7 +117,7 @@ it("switches releases under an open turn, without failing hooks that start durin
 		expect(result).toMatchObject({ code: 0, stderr: "" });
 		expect(result.stdout).toContain("Crosshead attached");
 	}
-	expect(deps.stage).toHaveBeenCalledOnce();
+	expect(deps.download).toHaveBeenCalledTimes(2);
 	expect(daemon().port).toBe(before.port);
 	expect(command(daemon().pid)).toContain(next);
 	expect([existsSync(marker), existsSync(staged)]).toEqual([false, false]);
@@ -102,4 +126,4 @@ it("switches releases under an open turn, without failing hooks that start durin
 	writeFileSync(transcript, "");
 	expect((await hook("Stop", "open", { last_assistant_message: "A batch holds exactly 37 items.", transcript_path: transcript, stop_hook_active: false })).code).toBe(0);
 	await vi.waitFor(() => expect(cli("memory", "hot", "--profile", "local", "--json")).toContain("37 items"), { timeout: 5_000, interval: 250 });
-}, 60_000);
+}, 90_000);

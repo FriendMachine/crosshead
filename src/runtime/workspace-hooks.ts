@@ -127,6 +127,17 @@ const hookFile = (binding: WorkspaceHookBinding): string =>
     ? path.join(binding.root, binding.host === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json")
     : path.join(binding.hostHome, binding.host === "codex" ? "hooks.json" : "settings.json");
 
+/** Every settings file and launcher that refreshing the workspace hooks may rewrite. */
+export const workspaceHookFiles = (paths: RuntimePaths): string[] => {
+  const policy = readWorkspaceHookPolicy(paths);
+  if (!policy) return [];
+  return [...new Set([
+    policyFile(paths),
+    ...hosts.flatMap(host => ["crosshead", "onlybots"].map(name => path.join(paths.bin, `${name}-${host}-hook`))),
+    ...policy.bindings.flatMap(binding => [hookFile(binding), path.join(binding.hostHome, binding.host === "codex" ? "hooks.json" : "settings.json")]),
+  ])];
+};
+
 const canonicalPlannedPath = (target: string): string => {
   const suffix: string[] = [];
   for (let current = path.resolve(target);; current = path.dirname(current)) {

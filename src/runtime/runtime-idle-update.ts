@@ -71,7 +71,8 @@ export const lastHostActivityMs = (paths: RuntimePaths): number => {
 /** True while a Crosshead hook process is still executing for some host. */
 export const hostHooksRunning = (excludePid: number, processTable = (): string => {
 	if (!process.getuid) throw new Error("Process ownership unavailable");
-	return execFileSync("/bin/ps", ["-u", String(process.getuid()), "-o", "pid=", "-o", "args="], {
+	// Without -ww, ps cuts lines to the terminal width (79 columns on macOS) and hides hooks.
+	return execFileSync("/bin/ps", ["-ww", "-u", String(process.getuid()), "-o", "pid=", "-o", "args="], {
 		encoding: "utf8", timeout: 2000, maxBuffer: 4 * 1024 * 1024,
 	});
 }): boolean => {
@@ -91,21 +92,23 @@ export const hostsQuiet = (paths: RuntimePaths, now: number, quietMs = AUTO_UPDA
 
 const switchFile = (paths: RuntimePaths): string => path.join(paths.state, "release-switch.json");
 
-/** Held while the daemon is replaced, so that a hook starting in that moment
- * waits for the new daemon instead of failing or starting a second one. */
-export const holdReleaseSwitch = (paths: RuntimePaths): (() => void) => {
-	writeJsonFile(switchFile(paths), { pid: process.pid, at: Date.now() });
-	return () => rmSync(switchFile(paths), { force: true });
-};
+export type ReleaseSwitchPhase = "installing" | "restarting";
+
+/** Holds new hooks back while a release is installed and the daemon replaced.
+ * Hooks record their activity before they look for this marker, and the updater
+ * looks for activity after writing it, so one always notices the other. */
+export const holdReleaseSwitch = (paths: RuntimePaths, phase: ReleaseSwitchPhase): void =>
+	writeJsonFile(switchFile(paths), { pid: process.pid, at: Date.now(), phase });
+export const endReleaseSwitch = (paths: RuntimePaths): void => rmSync(switchFile(paths), { force: true });
 
 /** A dead or overdue updater never holds hooks back. */
-export const releaseSwitchInProgress = (paths: RuntimePaths, now = Date.now()): boolean => {
+export const releaseSwitchInProgress = (paths: RuntimePaths, now = Date.now()): ReleaseSwitchPhase | null => {
 	try {
-		const { pid, at } = readJson(switchFile(paths));
-		if (!Number.isInteger(pid) || pid === process.pid || !Number.isFinite(at) || now - at > SWITCH_MAX_MS) return false;
+		const { pid, at, phase } = readJson(switchFile(paths));
+		if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || !Number.isFinite(at) || now - at > SWITCH_MAX_MS) return null;
 		process.kill(pid, 0);
-		return true;
-	} catch { return false; }
+		return phase === "restarting" ? phase : "installing";
+	} catch { return null; }
 };
 
 /** The organizational worker is restarted only by its operator, never by an
@@ -148,7 +151,7 @@ export const automaticUpdateDue = (paths: RuntimePaths, now = Date.now()): "chec
 		if (daemonRunsOrganizationalWorker(paths)) return null;
 		const stateFile = path.join(paths.state, "release-update.json");
 		const state = existsSync(stateFile) ? readJson(stateFile) : {};
-		if (state.status === "staged" && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
+		if (["staged", "switching"].includes(state.status) && hostsQuiet(paths, now) && !queueBlocksUpdate(paths, now)) return "switch";
 		const wait = state.status === "failed" ? AUTO_UPDATE_FAILED_RETRY_MS : AUTO_UPDATE_CHECK_INTERVAL_MS;
 		return now - (state.checkedAtMs ?? 0) >= wait ? "check" : null;
 	} catch { return null; } // Unreadable policy or state: leave it to an explicit command.

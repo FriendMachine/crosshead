@@ -1,6 +1,6 @@
 import { daemonOwnerIsLive, probeRuntimeDaemonHealth, readDaemonOwnershipState } from "./daemon-ownership";
 import { startDetachedRuntimeDaemon } from "./local-runtime";
-import { releaseSwitchInProgress } from "./runtime-idle-update";
+import { recordHostActivity, releaseSwitchInProgress } from "./runtime-idle-update";
 import { resolveRuntimePaths } from "./runtime-persistence";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -8,14 +8,19 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** Recover before dispatch, never replay an HTTP mutation after an ambiguous error. */
 export const ensureHookRuntime = async (home: string): Promise<void> => {
 	const paths = resolveRuntimePaths(home);
+	// Record first, then look: an updater that misses this hook has already
+	// written its marker, and one that sees it calls the switch off.
+	recordHostActivity(paths);
 	const switchDeadline = Date.now() + 8_000;
 	while (releaseSwitchInProgress(paths) && Date.now() < switchDeadline) await pause(50);
+	// A daemon that is being replaced must not be used, nor raced by a second one.
+	const restarting = () => releaseSwitchInProgress(paths) === "restarting";
 	const state = readDaemonOwnershipState(paths);
-	if (state && await probeRuntimeDaemonHealth(state)) return;
+	if (!restarting() && state && await probeRuntimeDaemonHealth(state)) return;
 	if ((process.env.CROSSHEAD_HOOK_AUTOSTART ?? process.env.ONLYBOTS_HOOK_AUTOSTART) === "0") {
 		throw new Error("Crosshead daemon is unavailable and hook autostart is disabled; run crosshead start");
 	}
-	if (!daemonOwnerIsLive(state)) {
+	if (!restarting() && !daemonOwnerIsLive(state)) {
 		// A coding hook cannot authorize restarting a paid organizational worker,
 		// nor silently replace it with a daemon lacking its worker configuration.
 		if (state?.organizationalWorkerConfigPath) {
@@ -32,7 +37,7 @@ export const ensureHookRuntime = async (home: string): Promise<void> => {
 	const deadline = Date.now() + 5_000;
 	do {
 		const current = readDaemonOwnershipState(paths);
-		if (current && await probeRuntimeDaemonHealth(current, Math.min(500, Math.max(1, deadline - Date.now())))) return;
+		if (!restarting() && current && await probeRuntimeDaemonHealth(current, Math.min(500, Math.max(1, deadline - Date.now())))) return;
 		await pause(100);
 	} while (Date.now() < deadline);
 	throw new Error("Crosshead daemon is unavailable; run crosshead doctor. Live owners are never killed by hooks");

@@ -1,17 +1,18 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { execFileSync, spawn } from "child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "fs";
 import os from "os";
 import path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { assertNoLiveRuntimeHosts, maintainRuntimeBeforeLaunch, maintainRuntimeWhenIdle, runtimeUpdatePolicy, nativeHostProcessesRunning } from "../../src/runtime/runtime-auto-update";
+import { assertNoLiveRuntimeHosts, maintainRuntimeBeforeLaunch, maintainRuntimeWhenIdle, runtimeUpdatePolicy, nativeHostProcessesRunning, withRuntimeUpdateLock } from "../../src/runtime/runtime-auto-update";
 import { AUTO_UPDATE_CHECK_INTERVAL_MS, AUTO_UPDATE_FAILED_RETRY_MS, AUTO_UPDATE_QUIET_MS, automaticUpdateDue, hostHooksRunning, lastHostActivityMs, recordHostActivity, releaseSwitchInProgress, startIdleUpdateTimer } from "../../src/runtime/runtime-idle-update";
 import { rollbackFromCli, updateFromCli } from "../../src/runtime/cli/core";
-import { fetchRuntimeReleaseArtifact, inspectInstalledRuntimeRelease, isAllowedRuntimeReleaseUrl, parseWrapperScriptTarget, resolveReleaseUpdateBaseUrl, updateManagedRuntimeRelease, runRuntimeInstallCommand } from "../../src/runtime/local-runtime";
+import { applyStagedRuntimeRelease, fetchRuntimeReleaseArtifact, inspectInstalledRuntimeRelease, isAllowedRuntimeReleaseUrl, parseWrapperScriptTarget, resolveReleaseUpdateBaseUrl, updateManagedRuntimeRelease, runRuntimeInstallCommand } from "../../src/runtime/local-runtime";
 import { shellQuote } from "../../src/runtime/adapter-utils";
 import { ensureRuntimeHomeLayout, profileFile, writeJsonFile } from "../../src/runtime/runtime-persistence";
 import { uploadAccountKey } from "../../src/runtime/upload-retry";
 
 const setup = () => {
-	const home = mkdtempSync(path.join(os.tmpdir(), "ob-auto-update-"));
+	const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), "ob-auto-update-")));
 	const p = ensureRuntimeHomeLayout(home);
 	const releaseRuntime = path.join(p.libRuntime, "old", "dist", "runtime");
 	mkdirSync(releaseRuntime, { recursive: true });
@@ -23,7 +24,9 @@ const setup = () => {
 		inspect: vi.fn(async () => ({ installed: "old", available: "new" })),
 		update: vi.fn(async (_home?: string, _options?: any) => ({ releaseId: "new" }) as any),
 		verify: vi.fn(async () => {}),
-		stage: vi.fn(async (_home?: string, _options?: any) => {}),
+		download: vi.fn(async (_home?: string, _options?: any) => {}),
+		stage: vi.fn(),
+		staged: vi.fn(() => true),
 		alive: (pid: number) => pid === 2001,
 		hooksRunning: vi.fn(() => true),
 		now: () => Date.now(),
@@ -198,8 +201,8 @@ describe("published runtime automatic updates", () => {
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
 		expect(deps.inspect).toHaveBeenCalledTimes(1);
 		expect(deps.verify).toHaveBeenCalledExactlyOnceWith("0.5.0-alpha.14", newDigest);
-		expect(deps.stage).toHaveBeenCalledExactlyOnceWith(home, { trustedSha256: newDigest, timeoutMs: 45_000, expectedReleaseId: newRelease });
-		expect(deps.verify.mock.invocationCallOrder[0]).toBeLessThan(deps.stage.mock.invocationCallOrder[0]!);
+		expect(deps.download).toHaveBeenCalledExactlyOnceWith(home, { trustedSha256: newDigest, timeoutMs: 45_000, expectedReleaseId: newRelease });
+		expect(deps.verify.mock.invocationCallOrder[0]).toBeLessThan(deps.download.mock.invocationCallOrder[0]!);
 		expect(deps.update).toHaveBeenCalledExactlyOnceWith(home, {
 			expectedReleaseId: newRelease, beforeApply: expect.any(Function), beforeRestart: expect.any(Function),
 		});
@@ -246,7 +249,7 @@ describe("published runtime automatic updates", () => {
 		const { home, p, deps } = autoSetup();
 		writeJsonFile(path.join(p.state, `${host}-hook.json`), { activeTurns: {} });
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
-		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.download).toHaveBeenCalledOnce();
 		expect(deps.update).not.toHaveBeenCalled();
 		deps.now = () => Date.now() + AUTO_UPDATE_QUIET_MS + 1000;
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
@@ -277,7 +280,7 @@ describe("published runtime automatic updates", () => {
 		deps.now = () => base + AUTO_UPDATE_QUIET_MS;
 		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
 		expect(deps.inspect).toHaveBeenCalledOnce();
-		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.download).toHaveBeenCalledOnce();
 	});
 
 	it("keeps the downloaded release when a hook runs into the switch, and retries without another download", async () => {
@@ -287,34 +290,140 @@ describe("published runtime automatic updates", () => {
 		expect(updateState(p)).toMatchObject({ status: "staged", available: newRelease });
 		deps.now = () => Date.now() + AUTO_UPDATE_QUIET_MS + 1000;
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toContain("automatically updated");
-		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.download).toHaveBeenCalledOnce();
 	});
-	it("lets running hooks finish before the daemon restarts, and holds new ones only during the restart", async () => {
+	it("holds new hooks back before it looks for activity, and changes nothing when it finds some", async () => {
 		const { home, p, deps } = autoSetup();
 		const marker = path.join(p.state, "release-switch.json");
+		const applied = vi.fn();
 		deps.update.mockImplementation(async (_home, options) => {
-			deps.hooksRunning.mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
-			const before = deps.hooksRunning.mock.calls.length;
-			await options.beforeRestart();
-			expect(deps.hooksRunning.mock.calls.length - before).toBe(3);
-			expect(existsSync(marker)).toBe(true);
+			deps.hooksRunning.mockImplementation(() => { expect(existsSync(marker)).toBe(true); return false; });
+			options.beforeApply();
+			applied();
+			expect(updateState(p).status).toBe("switching");
+			options.beforeRestart();
+			expect(JSON.parse(readFileSync(marker, "utf8")).phase).toBe("restarting");
 			return { releaseId: newRelease } as any;
 		});
+		// A write queued at the last moment is noticed as well.
+		deps.hooksRunning.mockImplementationOnce(() => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{ kind: "hot_write" }] }); return false; });
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("called off");
+		expect(applied).not.toHaveBeenCalled();
+		expect([updateState(p).status, existsSync(marker)]).toEqual(["staged", false]);
+		rmSync(path.join(p.state, "queue.json"));
+		deps.hooksRunning.mockImplementation(() => false);
 		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
 		expect(existsSync(marker)).toBe(false);
+	});
+	it("does not restart under a hook that stopped waiting for a slow install", async () => {
+		const { home, p, deps } = autoSetup();
+		const clock = vi.spyOn(Date, "now");
+		try {
+			deps.update.mockImplementation(async (_home, options) => {
+				options.beforeApply();
+				const later = Date.now() + 7_000;
+				clock.mockReturnValue(later);
+				deps.hooksRunning.mockReturnValue(true);
+				options.beforeRestart();
+				return { releaseId: newRelease } as any;
+			});
+			expect(await maintainRuntimeWhenIdle(home, deps)).toContain("called off");
+			expect(updateState(p).status).toBe("staged");
+		} finally { clock.mockRestore(); }
+	});
+	it("finishes an install that was killed after the release was recorded as installed", async () => {
+		const { home, p, deps } = autoSetup();
+		const state = { checkedAtMs: 0, installed: "0.5.0-alpha.12-cccccccccccc", available: oldRelease, sha256: "a".repeat(64), status: "switching" };
+		writeJsonFile(path.join(p.state, "release-update.json"), state);
+		deps.update.mockResolvedValue({ releaseId: oldRelease } as any);
+		expect(automaticUpdateDue(p)).toBe("switch");
+		expect(await maintainRuntimeWhenIdle(home, deps)).toContain("automatically updated");
+		expect(deps.inspect).not.toHaveBeenCalled();
+		expect(updateState(p)).toMatchObject({ status: "updated", installed: oldRelease, previous: state.installed });
+	});
+	it("never replaces the staged release while another process installs it", async () => {
+		const { home, p, deps } = autoSetup();
+		deps.hooksRunning.mockReturnValue(true);
+		await maintainRuntimeWhenIdle(home, deps);
+		deps.hooksRunning.mockReturnValue(false);
+		writeJsonFile(path.join(p.state, "daemon.json"), { status: "running", port: 1, pid: process.pid, controlToken: "t" });
+		const newest = `0.5.0-alpha.15-${"c".repeat(12)}`;
+		let install!: () => void, downloaded!: () => void;
+		const installing = new Promise<void>(resolve => { install = resolve; }), downloading = new Promise<void>(resolve => { downloaded = resolve; });
+		deps.stage.mockClear();
+		deps.update.mockImplementation(async () => { await installing; expect(deps.stage).not.toHaveBeenCalled(); return { releaseId: newRelease } as any; });
+		deps.download.mockImplementation(async () => { downloaded(); });
+		deps.inspect.mockResolvedValue({ installed: oldRelease, available: newest, sha256: "c".repeat(64) });
+		const launch = maintainRuntimeBeforeLaunch(home, 2000, deps);
+		await vi.waitFor(() => expect(deps.update).toHaveBeenCalled());
+		const daemon = maintainRuntimeWhenIdle(home, { ...deps, now: () => Date.now() + AUTO_UPDATE_CHECK_INTERVAL_MS + 1000, update: vi.fn(async () => ({ releaseId: newest }) as any) });
+		await downloading; // The slow part does not wait for the install.
+		install();
+		expect(await launch).toContain("automatically updated");
+		await daemon;
+	});
+	it("recovers update locks left behind by a crash, and respects a live one", async () => {
+		const { home, p } = autoSetup();
+		const lock = path.join(p.state, "release-update.lock");
+		const old = new Date(Date.now() - 60_000);
+		for (const [content, recovery] of [["", false], [JSON.stringify({ pid: 2 ** 30 }), true]] as const) {
+			writeFileSync(lock, content); utimesSync(lock, old, old);
+			if (recovery) { writeFileSync(`${lock}.recovery`, ""); utimesSync(`${lock}.recovery`, old, old); }
+			expect(await withRuntimeUpdateLock(home, () => "ran")).toBe("ran");
+			expect([existsSync(lock), existsSync(`${lock}.recovery`)]).toEqual([false, false]);
+		}
+		writeFileSync(lock, JSON.stringify({ pid: process.pid })); utimesSync(lock, old, old);
+		const waiting = vi.fn();
+		const run = withRuntimeUpdateLock(home, waiting);
+		await new Promise(resolve => setTimeout(resolve, 300));
+		expect(waiting).not.toHaveBeenCalled();
+		rmSync(lock);
+		await run;
+		expect(readdirSync(p.state).filter(name => name.includes(".lock"))).toEqual([]);
+	});
+	it("downloads again when the staged copy is gone, and lets hosts launch with an unreadable record", async () => {
+		const { home, p, deps } = autoSetup();
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: 0, status: "staged", installed: oldRelease, available: newRelease, sha256: newDigest });
+		deps.staged.mockReturnValue(false);
+		await maintainRuntimeWhenIdle(home, deps);
+		expect(deps.download).toHaveBeenCalledOnce();
+		writeJsonFile(path.join(p.state, "release-update.json"), { checkedAtMs: Date.now(), status: "staged" });
+		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
+		await expect(applyStagedRuntimeRelease(home, { expectedReleaseId: ".." })).rejects.toThrow("Invalid runtime release ID");
+		expect(existsSync(p.libRuntime)).toBe(true);
+	});
+	it("sees a real running hook, however narrow the terminal is", async () => {
+		const { home } = autoSetup();
+		const directory = path.join(home, "a-long-directory-name".repeat(6), "dist", "runtime");
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(path.join(directory, "claude-code-hook.js"), "console.log('up'); setInterval(() => {}, 1000);");
+		vi.stubEnv("COLUMNS", "80");
+		const child = spawn(process.execPath, [path.join(directory, "claude-code-hook.js"), "Stop"]);
+		try {
+			await new Promise(resolve => child.stdout.once("data", resolve));
+			const table = () => execFileSync("/bin/ps", ["-ww", "-p", String(child.pid), "-o", "pid=", "-o", "args="], { encoding: "utf8" });
+			expect(hostHooksRunning(1, table)).toBe(true);
+			expect(hostHooksRunning(1)).toBe(true);
+		} finally { child.kill("SIGKILL"); vi.unstubAllEnvs(); }
 	});
 	it("never lets a dead, overdue or unreadable switch hold hooks back", () => {
 		const { p } = autoSetup();
 		const marker = path.join(p.state, "release-switch.json");
 		const now = Date.now();
-		expect(releaseSwitchInProgress(p, now)).toBe(false);
+		expect(releaseSwitchInProgress(p, now)).toBeNull();
 		writeJsonFile(marker, { pid: process.ppid, at: now });
-		expect(releaseSwitchInProgress(p, now)).toBe(true);
-		expect(releaseSwitchInProgress(p, now + 61_000)).toBe(false);
+		expect(releaseSwitchInProgress(p, now)).toBe("installing");
+		writeJsonFile(marker, { pid: process.ppid, at: now, phase: "restarting" });
+		expect(releaseSwitchInProgress(p, now)).toBe("restarting");
+		expect(releaseSwitchInProgress(p, now + 61_000)).toBeNull();
 		writeJsonFile(marker, { pid: 2 ** 30, at: now });
-		expect(releaseSwitchInProgress(p, now)).toBe(false);
+		expect(releaseSwitchInProgress(p, now)).toBeNull();
+		for (const pid of [0, -1]) {
+			writeJsonFile(marker, { pid, at: now });
+			expect(releaseSwitchInProgress(p, now)).toBeNull();
+		}
 		writeFileSync(marker, "{");
-		expect(releaseSwitchInProgress(p, now)).toBe(false);
+		expect(releaseSwitchInProgress(p, now)).toBeNull();
 	});
 	it("keeps a verified download while offline, and drops it when the release is withdrawn", async () => {
 		const { home, p, deps } = autoSetup();
@@ -339,12 +448,12 @@ describe("published runtime automatic updates", () => {
 		await maintainRuntimeWhenIdle(home, deps);
 		deps.now = () => base + AUTO_UPDATE_CHECK_INTERVAL_MS + 1000;
 		await maintainRuntimeWhenIdle(home, deps);
-		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.download).toHaveBeenCalledOnce();
 		const newest = `0.5.0-alpha.15-${"c".repeat(12)}`;
 		deps.inspect.mockResolvedValue({ installed: oldRelease, available: newest, sha256: "c".repeat(64) });
 		deps.now = () => base + 2 * AUTO_UPDATE_CHECK_INTERVAL_MS + 2000;
 		await maintainRuntimeWhenIdle(home, deps);
-		expect(deps.stage).toHaveBeenCalledTimes(2);
+		expect(deps.download).toHaveBeenCalledTimes(2);
 		expect(updateState(p).available).toBe(newest);
 	});
 	it("drops a waiting release once an operator installed it or a newer one", async () => {
@@ -525,7 +634,7 @@ describe("published runtime automatic updates", () => {
 
 	it("defers when active work begins during the download", async () => {
 		const { home, p, deps } = autoSetup();
-		deps.stage.mockImplementation(async () => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{}] }); });
+		deps.download.mockImplementation(async () => { writeJsonFile(path.join(p.state, "queue.json"), { items: [{}] }); });
 		expect(await maintainRuntimeBeforeLaunch(home, 2000, deps)).toBe("");
 		expect(deps.update).not.toHaveBeenCalled();
 	});
@@ -534,7 +643,7 @@ describe("published runtime automatic updates", () => {
 		const { home, deps } = autoSetup();
 		deps.hooksRunning.mockReturnValue(true);
 		await maintainRuntimeBeforeLaunch(home, 2000, deps);
-		expect(deps.stage).toHaveBeenCalledOnce();
+		expect(deps.download).toHaveBeenCalledOnce();
 		expect(deps.update).not.toHaveBeenCalled();
 	});
 
