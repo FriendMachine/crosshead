@@ -65,11 +65,15 @@ from it is in scope.
 
 1. **Install and self-update.** The production installer reads release metadata
    and checks the tarball digest. The updater reads metadata only from
-   `https://crosshead.sh`. In `auto` mode an update runs from the daemon's
-   detached updater or a host launch, once every turn has stopped and no host
-   hook has run for ten minutes. Open idle sessions do not block it. It verifies a
-   Sigstore build attestation for the exact digest, GitHub Actions release
-   workflow and tag before installing. In `manual` mode, the operator supplies
+   `https://crosshead.sh`. In `auto` mode the daemon's detached updater, or
+   a host launch when no daemon runs, verifies a Sigstore build attestation for
+   the exact digest, GitHub Actions release workflow and tag, then downloads and
+   unpacks the release under `lib/runtime/.staged`. It is installed from there
+   once no host hook has run for a minute, even if turns are open. Between those
+   steps the unpacked files are protected only by the private runtime home, like
+   the installed release itself. A marker with the updater's PID holds new hooks
+   back while the release is installed and the daemon restarts; dead or overdue
+   markers are ignored. In `manual` mode, the operator supplies
    a trusted SHA-256 from an independent channel. Both paths validate archive
    entries and run `npm ci --omit=dev --ignore-scripts` with install scripts
    disabled. Remote verification and download failures do not prevent host

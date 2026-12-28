@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { daemonOwnerIsLive, probeRuntimeDaemonHealth } from "../../src/runtime/daemon-ownership";
+import { daemonOwnerIsLive, probeRuntimeDaemonHealth, readRuntimeDaemonHealth } from "../../src/runtime/daemon-ownership";
 import { daemonFile, ensureRuntimeHomeLayout, loadDaemonState, saveDaemonState } from "../../src/runtime/runtime-persistence";
 import { stopDetachedRuntimeDaemon } from "../../src/runtime/local-runtime";
 import { reportHookFailure } from "../../src/runtime/hook-runtime";
@@ -11,7 +11,7 @@ import { reportHookFailure } from "../../src/runtime/hook-runtime";
 const { ensureHookRuntime } = require("../../dist/runtime/hook-runtime") as typeof import("../../src/runtime/hook-runtime");
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const fixture = async (run: (home: string) => Promise<void>) => {
-	const home = mkdtempSync(path.join(os.tmpdir(), "ob-hook-recovery-"));
+	const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), "ob-hook-recovery-")));
 	ensureRuntimeHomeLayout(home);
 	try { await run(home); }
 	finally {
@@ -42,6 +42,54 @@ describe("hook daemon recovery", () => {
 		expect(loadDaemonState(paths).ownerId).toBe(recovered.ownerId);
 		expect(readFileSync(marker, "utf8")).toBe("saved continuity");
 	}), 25_000);
+
+	it("waits for a release switch and never starts a second daemon during the restart", async () => fixture(async home => {
+		const paths = ensureRuntimeHomeLayout(home);
+		const marker = path.join(paths.state, "release-switch.json");
+		// Vitest's parent stands in for the updater: a live process that is not this one.
+		const hold = (phase: string) => writeFileSync(marker, JSON.stringify({ pid: process.ppid, at: Date.now(), phase }));
+		hold("installing");
+		let finished = false;
+		const waiting = ensureHookRuntime(home).then(() => { finished = true; });
+		await pause(1_000);
+		expect(finished).toBe(false);
+		expect(loadDaemonState(paths).status).not.toBe("running");
+		// The updater must be able to see the waiting hook.
+		expect(Date.now() - JSON.parse(readFileSync(path.join(paths.state, "host-activity.json"), "utf8")).at).toBeLessThan(5_000);
+		rmSync(marker);
+		await waiting;
+		const running = loadDaemonState(paths);
+		expect(await probeRuntimeDaemonHealth(running)).toBe(true);
+		// Neither a daemon about to stop nor one of the hook's own is used.
+		hold("restarting");
+		await expect(ensureHookRuntime(home)).rejects.toThrow("daemon is unavailable");
+		await stopDetachedRuntimeDaemon(home);
+		hold("installing");
+		await expect(ensureHookRuntime(home)).rejects.toThrow("daemon is unavailable");
+		expect(loadDaemonState(paths).status).not.toBe("running");
+		rmSync(marker);
+	}), 45_000);
+
+	it("starts the daemon itself when a slow switch ends without one", async () => fixture(async home => {
+		const paths = ensureRuntimeHomeLayout(home);
+		const marker = path.join(paths.state, "release-switch.json");
+		writeFileSync(marker, JSON.stringify({ pid: process.ppid, at: Date.now(), phase: "installing" }));
+		setTimeout(() => rmSync(marker), 7_000);
+		await ensureHookRuntime(home);
+		expect(await probeRuntimeDaemonHealth(loadDaemonState(paths))).toBe(true);
+	}), 30_000);
+
+	it("starts the installed release, even from a hook of an older one", async () => fixture(async home => {
+		const paths = ensureRuntimeHomeLayout(home);
+		const runtime = path.join(paths.libRuntime, "installed", "dist", "runtime");
+		cpSync(path.resolve(__dirname, "../../dist"), path.join(paths.libRuntime, "installed", "dist"), { recursive: true });
+		symlinkSync(path.resolve(__dirname, "../../node_modules"), path.join(paths.libRuntime, "installed", "node_modules"));
+		for (const [name, script] of [["onlybotsctl", "cli.js"], ["onlybotsd", "daemon.js"]]) {
+			writeFileSync(path.join(paths.bin, name), `#!/bin/sh\nnode '${path.join(runtime, script)}' "$@"\n`, { mode: 0o755 });
+		}
+		await ensureHookRuntime(home);
+		expect((await readRuntimeDaemonHealth(loadDaemonState(paths)))?.daemonScriptPath).toBe(path.join(runtime, "daemon.js"));
+	}), 30_000);
 
 	it("honors disabled autostart and refuses to relaunch a paid worker", async () => fixture(async home => {
 		vi.stubEnv("ONLYBOTS_HOOK_AUTOSTART", "0");

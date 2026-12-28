@@ -16,7 +16,7 @@ type Dispatch = typeof dispatchNativeHostEvent;
 // OpenCode itself. Always dispatch through the Node selected at installation.
 const dispatchFromOpenCode: Dispatch = async (config, event, turn) => new Promise((resolve, reject) => {
   const child = execFile(config.nodeExecutable, [path.join(__dirname, "native-host-hook.js"), "--host", "opencode", "--home", config.runtimeHome],
-    { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 262_144 }, (error, stdout) => {
+    { timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 262_144 }, (error, stdout) => {
       if (error) { reject(new Error("Crosshead hook unavailable")); return; }
       try {
         const result = JSON.parse(stdout);

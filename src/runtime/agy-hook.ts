@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { assertManagedFilePath, parseArgs, writeManagedFile } from "./adapter-utils";
 import { loadNativeHostConfig, type NativeHostConfig } from "./native-host-adapter";
 import { dispatchNativeHostEvent } from "./native-host-hook";
-import { AUTO_UPDATE_TURN_MAX_MS, recordHostActivity } from "./runtime-idle-update";
+import { HOST_TURN_MAX_MS, recordHostActivity } from "./runtime-idle-update";
 import { loadProfile, resolveRuntimePaths } from "./runtime-persistence";
 import { readWorkspaceHookPolicy, workspaceProfileOverrideFor } from "./workspace-hooks";
 import { workspaceDirectoryPath, workspaceProjectRoot } from "./workspace-identity";
@@ -195,7 +195,7 @@ const handleHook = async (event: "prepare" | "complete", input: AgyHookInput, ho
 	const promptHash = digest(prompt);
 	const sameRequest = active?.workspaceRoot === workspaceRoot && active.promptHash === promptHash;
 	const sameProfile = active?.profileName === profileName && active.identity === identity;
-	const matches = active && "previousUser" in active && sameRequest && sameProfile && Date.now() - Date.parse(active.updatedAt) < AUTO_UPDATE_TURN_MAX_MS;
+	const matches = active && "previousUser" in active && sameRequest && sameProfile && Date.now() - Date.parse(active.updatedAt) < HOST_TURN_MAX_MS;
 	const canCapture = profile?.memoryMode === "assist" || profile?.memoryMode === "auto";
 	const saveState = (value: ConversationState) => {
 		if (value.activeTurns || value.handledUser) writeManagedFile(file, JSON.stringify(value), paths.home);
