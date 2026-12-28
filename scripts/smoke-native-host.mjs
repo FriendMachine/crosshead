@@ -89,9 +89,14 @@ const invoke = (prompt, resume = false) => host === "hermes"
   ? run(`turn-${stage}`, binary, ["chat", "--provider", "custom", "--base-url", baseURL, "--api-key", "fixture-only", "-m", "crosshead-test", "--oneshot", "--format", "stream-json", ...(resume ? ["--resume", "latest"] : []), "-q", prompt])
   : run(`turn-${stage}`, binary, ["run", "--format", "json", ...(resume ? ["--continue"] : []), prompt]);
 const client = new LocalRuntimeClient({ home, timeoutMs: 5000 });
+// Reads include queued writes, so also wait for the queue to empty: this checks the turn was written.
+const queuedWrites = () => {
+  const file = path.join(paths.state, "queue.json");
+  return existsSync(file) && JSON.parse(readFileSync(file, "utf8")).items.some(item => item.kind === "hot_write");
+};
 const waitCaptured = async (needle = marker) => {
   for (let i = 0; i < 100; i++) {
-    const hot = await client.readHotMemory(profileName, "all").catch(() => null);
+    const hot = queuedWrites() ? null : await client.readHotMemory(profileName, "all").catch(() => null);
     if (JSON.stringify(hot).includes(needle)) return hot;
     await new Promise(resolve => setTimeout(resolve, 100));
   }

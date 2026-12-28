@@ -584,6 +584,19 @@ describe("switching tools after a limit", () => {
 		await h.claude.prepareTurn({ ...turn, turnId: "t3" });
 		expect(h.sync().status().pendingCount).toBe(0);
 	});
+	it("keeps a finished turn that was still queued when memory was turned off", async () => {
+		const h = harness(true);
+		const profile = h.profile as { memoryMode: string };
+		await h.claude.prepareTurn(turn);
+		await h.claude.completeTurn({ ...finish, summary: "Backoff added." });
+		profile.memoryMode = "off";
+		await h.lifecycle.flushDueItems(true);
+		await h.lifecycle.restoreLocalHotWrites();
+		expect(JSON.stringify(h.read())).not.toContain("Backoff added.");
+		profile.memoryMode = "assist";
+		await h.lifecycle.flushDueItems(true);
+		expect(h.offered().map(e => e.summary)).toEqual(["Backoff added."]);
+	});
 	it("holds a write the worker had already claimed when the identity changed", async () => {
 		for (const hotSync of ["true", "false"]) {
 			const h = harness(true);
