@@ -149,6 +149,7 @@ const generalHelpLines = (): string[] => [
 		lessonHelpLine,
 		"crosshead memory failed [list | retry <id> | discard <id>] [--profile <name>] [--home <path>]",
 		"crosshead memory sync [--home <path>] [--profile <name>]",
+		"crosshead memory sync encrypt [--profile <name>] [--confirm-key-backup [--quarantine-unverified <ID>]]  Preview or enable one-way encryption",
 		"crosshead memory hot reset --scope <scope> [--home <path>] [--profile <name>]",
 		"crosshead memory hot [--inspect] [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead memory warm [--home <path>] [--profile <name>] [--type <type>] [--status <status>] [--include-system] [--json|--debug]",

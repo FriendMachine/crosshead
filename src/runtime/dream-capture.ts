@@ -1,3 +1,4 @@
+import { encryptedHotSyncRequired } from "./hot-sync-privacy";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -21,6 +22,8 @@ export function setDreamCapture(
   stateDir: string, profile: RuntimeLifecycleProfile, workspaceId: string, governor: ContinuityGovernorState, enabled: boolean
 ) {
   if (enabled) {
+    if (!isLocalOnlyRuntimeProfile(profile) && encryptedHotSyncRequired(stateDir,profile))
+      throw new Error("Encrypted hot sync disables automatic archive uploads.");
     const blocker = dreamCaptureBlocker(profile, governor);
     if (blocker) throw new Error(blocker);
     if (dreamCaptureDecision(stateDir, profile, workspaceId, governor).grant) return;
@@ -69,6 +72,8 @@ export function dreamCaptureDecision(
 ): { grant: DreamCaptureGrant | null; reason: string; canEnable?: boolean } {
   const blocked = (reason: string, canEnable = false) => ({ grant: null, reason, canEnable });
   const mode = profile.memoryMode;
+  if (!isLocalOnlyRuntimeProfile(profile) && encryptedHotSyncRequired(stateDir,profile))
+    return blocked("Encrypted hot sync disables automatic archive uploads.");
   const reason = dreamCaptureBlocker(profile, governor, explicit);
   if (reason) return blocked(reason);
   if (!workspaceId) return blocked("A workspace is required.");

@@ -116,8 +116,9 @@ this runtime must observe these rules:
 - Handoff capsules are signed and verified locally. The client never sends an
   `nsec` header and does not trust hosted `validation` or `inspection` fields.
   Cross-machine exchange uses the signed capsule bytes.
-- Hot-memory `content` is a `crosshead_signed_memory_v1` envelope. The server
-  stores it opaquely. Reads with a missing, altered, foreign, or wrong-scope
+- Revisioned hot-memory `content` is a `crosshead_signed_memory_v2` envelope by
+  default. [Encrypted sync](HOT-SYNC.md#encrypted-hot-sync) wraps that envelope
+  in authenticated ciphertext and an outer signature before upload. Reads with a missing, altered, foreign, or wrong-scope
   signature are discarded locally.
 - Native hooks may render warm and cold archive records when the exact task
   snapshot matches a locally approved SHA-256 digest. That digest binds the

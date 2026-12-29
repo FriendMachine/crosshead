@@ -1,3 +1,4 @@
+import { encryptedHotSyncRequired } from "./hot-sync-privacy";
 import { applyMailPage, readMailItem, inspectMailView, mailCursor, pruneRemovedMailProfiles, reserveMailNotices, confirmMailNotices, mailNoticeContacts, type MailView } from "./mail-cache";
 import { agentDealsAdvertised } from "./capability-cache";
 import type { AgentMailRequest } from "./agent-mail";
@@ -3755,7 +3756,12 @@ export class OnlyBotsLocalRuntimeDaemon {
 		if (body.action === "link" && typeof body.root === "string" && typeof body.name === "string") return manager.link(body.root, body.name);
 		if (body.action === "reset" && typeof body.scope === "string") return manager.reset(body.scope);
 		if (body.action === "inspect") return manager.read(typeof body.scope === "string" ? body.scope : "all", true);
-		if (body.action === "status") return manager.status();
+		if (body.action === "encrypt") return manager.enableEncryption(body.confirmed === true, typeof body.quarantineId === "string" ? body.quarantineId : undefined);
+		if (body.action === "status") {
+			const status = manager.status();
+			return status.encryption === "server_readable" ? status :
+				{ ...status, heldReadableUploads: this.lifecycleManager.heldUploadCount(profileName) };
+		}
 		throw new Error("Invalid hot-sync control action");
 	}
 
@@ -3773,6 +3779,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const manager=getHotSyncManager({stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName:resolvedProfileName});
 			return manager.read(scope ?? "shared");
 		}
+		if (profile && encryptedHotSyncRequired(this.paths.state,profile)) throw new Error("Encrypted memory requires local hot sync");
 		if (!allowHostedFallback) {
 			throw new Error("Workspace memory search requires local hot sync for hosted profiles. Pass a saved checkpoint in the task brief while hot sync is disabled.");
 		}
