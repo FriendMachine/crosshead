@@ -1,3 +1,4 @@
+import { encryptedHotSyncRequired } from "./hot-sync-privacy";
 import { applyMailPage, readMailItem, inspectMailView, mailCursor, pruneRemovedMailProfiles, reserveMailNotices, confirmMailNotices, mailNoticeContacts, type MailView } from "./mail-cache";
 import { agentDealsAdvertised } from "./capability-cache";
 import type { AgentMailRequest } from "./agent-mail";
@@ -2433,6 +2434,8 @@ const resolveClaudeHookScriptPath = (): string => path.resolve(__dirname, "claud
 
 const CONSOLE_CHALLENGE_PATTERN = /^(onlybots_link_[A-Za-z0-9_-]{20,128}|onlybots_org_attach_v1:[A-Za-z0-9_.:-]{20,400})$/;
 
+class MissingProfileSecretError extends Error {}
+
 export class OnlyBotsLocalRuntimeDaemon {
 	private server: HttpServer | null = null;
 	private ownership: RuntimeDaemonOwnership | null = null;
@@ -3753,7 +3756,12 @@ export class OnlyBotsLocalRuntimeDaemon {
 		if (body.action === "link" && typeof body.root === "string" && typeof body.name === "string") return manager.link(body.root, body.name);
 		if (body.action === "reset" && typeof body.scope === "string") return manager.reset(body.scope);
 		if (body.action === "inspect") return manager.read(typeof body.scope === "string" ? body.scope : "all", true);
-		if (body.action === "status") return manager.status();
+		if (body.action === "encrypt") return manager.enableEncryption(body.confirmed === true, typeof body.quarantineId === "string" ? body.quarantineId : undefined);
+		if (body.action === "status") {
+			const status = manager.status();
+			return status.encryption === "server_readable" ? status :
+				{ ...status, heldReadableUploads: this.lifecycleManager.heldUploadCount(profileName) };
+		}
 		throw new Error("Invalid hot-sync control action");
 	}
 
@@ -3771,6 +3779,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			const manager=getHotSyncManager({stateDir:this.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName:resolvedProfileName});
 			return manager.read(scope ?? "shared");
 		}
+		if (profile && encryptedHotSyncRequired(this.paths.state,profile)) throw new Error("Encrypted memory requires local hot sync");
 		if (!allowHostedFallback) {
 			throw new Error("Workspace memory search requires local hot sync for hosted profiles. Pass a saved checkpoint in the task brief while hot sync is disabled.");
 		}
@@ -4203,17 +4212,18 @@ export class OnlyBotsLocalRuntimeDaemon {
 		const profile = name ? loadProfile(this.paths, name) : null;
 		if (!name || !profile || !/^[a-f0-9]{64}$/.test(eventId)) throw new Error("A configured profile and valid event ID are required");
 		if (isLocalOnlyRuntimeProfile(profile)) throw new Error("Agent mail requires a hosted identity");
-		let caughtUp = false;
+		let caughtUp = false, keyError: string | undefined;
 		try { caughtUp = await this.syncMail(name); }
 		catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
+			if (error instanceof MissingProfileSecretError) keyError = error.message;
 		}
 		this.assertMailProfileCurrent(profile);
 		const item = readMailItem(this.paths.state, profile, eventId, true);
-		if (!item && !caughtUp) throw new Error("Mail refresh incomplete. Retry after catch-up.");
+		if (!item && !caughtUp) throw new Error(keyError ?? "Mail refresh incomplete. Retry after catch-up.");
 
 		if (!item) throw new Error("Message is unavailable to this profile");
-		return { ...item, textTrust: item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" };
+		return { ...item, ...(keyError ? {syncError:keyError} : {}), protection: item.protection ?? "server_readable", textTrust: item.protection === "end_to_end" && item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" };
 	}
 
 	async viewAgentMail(view: MailView, context?: string, profileName?: string) {
@@ -4225,10 +4235,11 @@ export class OnlyBotsLocalRuntimeDaemon {
 		try { caughtUp = await this.syncMail(name); } catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
 			online = false;
-			syncError = error instanceof Error && /mail feed/.test(error.message) ? "Invalid hosted mail feed; cursor preserved" : "Mail refresh unavailable";
+			syncError = error instanceof MissingProfileSecretError ? error.message :
+				error instanceof Error && /mail feed/.test(error.message) ? "Invalid hosted mail feed. Cursor preserved." : "Mail refresh unavailable";
 		}
 		this.assertMailProfileCurrent(profile);
-		return { viewer: profile.npub, profileName: name, online, caughtUp, syncError, view, items: inspectMailView(this.paths.state, profile, view, context).map(item => ({ ...item, textTrust: item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" })) };
+		return { viewer: profile.npub, profileName: name, online, caughtUp, syncError, view, items: inspectMailView(this.paths.state, profile, view, context).map(item => ({ ...item, protection: item.protection ?? "server_readable", textTrust: item.protection === "end_to_end" && item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" })) };
 	}
 
 	async sendAgentMail(request: AgentMailRequest, profileName?: string): Promise<Record<string, unknown>> {
@@ -4312,7 +4323,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			unreadOnly: parseBoolean(request.unreadOnly ?? request.unread_only),
 			includeTerminal: parseBoolean(request.includeTerminal ?? request.include_terminal),
 			limit: parseLimit(request.limit),
-		});
+		}, true);
 		await this.persistSession(resolvedProfileName, secret, client);
 		return result;
 	}
@@ -4390,7 +4401,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		}
 		const secret = loadSecret(this.paths, profileName);
 		if (!secret) {
-			throw new Error(`Missing secure-store secret for profile ${profileName}`);
+			throw new MissingProfileSecretError(`Missing secure-store secret for profile ${profileName}. Restore the original profile secret from a trusted backup. The server cannot recover it.`);
 		}
 		const client = new HostedOnlyBotsClient({
 			apiBase: profile.apiBase,

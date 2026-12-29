@@ -1,3 +1,4 @@
+import { encryptedHotSyncRequired } from "./hot-sync-privacy";
 import { redactCredentialsDeep } from "./redact-credentials";
 import {
   ARCHIVE_RECALL_BUDGET, archiveApprovalFitsScope, archivePackId, dropCachedArchiveRecall, findArchiveRecallApproval, readArchiveRecallSnapshot,
@@ -1783,6 +1784,8 @@ export class RuntimeLifecycleManager {
       const state = this.loadQueueState();
       const { profileName, profile, secret } = this.resolveProfile(request.profileName ?? null);
       const localOnlyProfile = isLocalOnlyRuntimeProfile(profile);
+      const encrypted = !localOnlyProfile && encryptedHotSyncRequired(this.deps.paths.state, profile);
+      if (encrypted && !hotSyncEnabled()) throw new Error("Encrypted memory requires hot sync. Restart without CROSSHEAD_HOT_SYNC_ENABLED=false.");
       const event = this.hydrateEventFromPriorTurnStart(this.normalizeEvent(request, profileName));
       if(hotSyncEnabled() && !localOnlyProfile && event.workspaceId)getHotSyncManager({stateDir:this.deps.paths.state,origin:profile.apiBase,npub:profile.npub,nsec:secret.nsec,profileName}).activate(event.runtime,event.workspaceId);
       const continuity = this.deps.loadContinuityGovernorState();
@@ -2254,7 +2257,7 @@ export class RuntimeLifecycleManager {
         );
       }
 
-      const warmCandidates = event.payload.checkpointOnly === true ? [] : buildWarmPromotionCandidates(event);
+      const warmCandidates = encrypted || event.payload.checkpointOnly === true ? [] : buildWarmPromotionCandidates(event);
       if (warmCandidates.length > 0) {
         if (continuity.paused) {
           actions.push(
@@ -2330,14 +2333,14 @@ export class RuntimeLifecycleManager {
 
       const transcriptColdBatchItems = buildColdBatchItems(event);
       const scope = mergeAllowedScopeWithGovernor(event.payload.allowedScope ?? event.payload.allowed_scope, continuity.memoryScope);
-      const coldAllowed = !continuity.invalidConfiguration && !localOnlyProfile && profile.features.coldSync && scope.includeColdMemory &&
+      const coldAllowed = !encrypted && !continuity.invalidConfiguration && !localOnlyProfile && profile.features.coldSync && scope.includeColdMemory &&
 	policy.governance.budgetCeilings.maxBudgetSats > 0;
       const continuityOutcomeItems: RuntimeColdBatchItem[] = [];
       let capture: DreamCaptureGrant | undefined;
       let capturedTurnId: string | undefined;
       let duplicateTurn = false;
       let captureSkip: string | null = null;
-      if (hotSyncEnabled() && (event.type === "turn.completed" || event.type === "turn.failed")) {
+      if (!encrypted && hotSyncEnabled() && (event.type === "turn.completed" || event.type === "turn.failed")) {
 	const decision = dreamCaptureDecision(this.deps.paths.state, profile, event.workspaceId, continuity,
 	  request.payload?.allowColdSync === true || request.payload?.allow_cold_sync === true);
 	if (!decision.grant || !scope.includeHotMemory || !scope.includeWarmMemory || !scope.includeColdMemory) {
@@ -2881,6 +2884,10 @@ export class RuntimeLifecycleManager {
     return current;
   }
 
+  heldUploadCount(profileName: string): number {
+    return this.loadQueueState().items.filter(item => item.profileName === profileName).length;
+  }
+
   private loadQueueState(): RuntimeQueueState {
     return normalizeQueueState(parseJsonFile(queueFile(this.deps.paths.state), { items: [], processedEventIds: [] }));
   }
@@ -3400,6 +3407,7 @@ export class RuntimeLifecycleManager {
 
   private buildClient(profile: RuntimeLifecycleProfile, secret: RuntimeLifecycleSecret, verifyUpload?: () => void): HostedOnlyBotsClient {
     return new HostedOnlyBotsClient({
+      encryptedHotSync: () => encryptedHotSyncRequired(this.deps.paths.state,profile),
       beforeColdIngest: verifyUpload,
       beforeWarmCommit: verifyUpload,
       apiBase: profile.apiBase,
@@ -3648,6 +3656,13 @@ export class RuntimeLifecycleManager {
 	// It is never delivered, so failing to move it aside must not use up its retries either.
 	try { this.holdHotWrite(item); } catch { remaining.push(item); }
 	continue;
+      }
+      const owner = this.queueProfile(item.profileName);
+      if (owner && !isLocalOnlyRuntimeProfile(owner) && encryptedHotSyncRequired(this.deps.paths.state, owner)) {
+        // Keep pre-existing archive work local. Activation must not turn an earlier queued
+        // hot snapshot, promotion or transcript into a readable copy of an encrypted turn.
+        remaining.push(item);
+        continue;
       }
       if (item.kind !== "hot_write" && !item.identityScope) {
 	// Pre-upgrade retries contain a mutable profile name only. Preserve
@@ -3928,6 +3943,7 @@ export class RuntimeLifecycleManager {
     // Authentication may have waited on the network. Check the actual
     // destination and live policy again immediately before the paid POST.
     const verifyUpload = () => {
+      if (encryptedHotSyncRequired(this.deps.paths.state, profile)) throw new UploadDispatchCanceled(true);
       if (item.kind === "hot_write") return;
       const current = this.queueProfile(item.profileName);
       const governor = this.deps.loadContinuityGovernorState();

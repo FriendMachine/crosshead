@@ -71,7 +71,7 @@ const formatInboxStateForDisplay = (result: Record<string, unknown>): string => 
 			  ? item.plaintext
 			  : "";
 		const output = [
-		  `- ${String(item.id ?? "unknown")} ${String(item.status ?? "unknown")}/${String(item.priority ?? "none")}/${String(inboxEvent?.eventType ?? "item")} ${truncateForPresentation(summaryText, 120)}`,
+		  `- ${String(item.id ?? "unknown")} ${String(item.status ?? "unknown")}/${String(item.priority ?? "none")}/${String(inboxEvent?.eventType ?? "item")} [${String(item.protection ?? "server_readable")}] ${truncateForPresentation(summaryText, 120)}`,
 		];
 		if (collaborationContext) {
 		  output.push(
@@ -227,6 +227,7 @@ export const messagesFromCli = async (argv: string[]): Promise<string> => {
 			{
 		inboxId,
 		messageEventId,
+		...(flags["allow-server-readable"] === true ? {allowServerReadable:true} : {}),
 		actorRuntimeHost:
 		  typeof flags["actor-runtime-host"] === "string"
 			? flags["actor-runtime-host"]
@@ -252,6 +253,7 @@ export const messagesFromCli = async (argv: string[]): Promise<string> => {
 			{
 		inboxId,
 		messageEventId,
+		...(flags["allow-server-readable"] === true ? {allowServerReadable:true} : {}),
 		actorRuntimeHost:
 		  typeof flags["actor-runtime-host"] === "string"
 			? flags["actor-runtime-host"]

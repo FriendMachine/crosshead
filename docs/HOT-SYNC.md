@@ -2,9 +2,43 @@
 
 Local hot sync is the default beginning with v0.5.0-alpha.7. The server must
 run migration 0034 and enable `CROSSHEAD_HOT_SYNC_ENABLED=true`; participating
-devices use protocol 2. The daemon owns this decision. Set
+devices use protocol 2 for readable sync. Encrypted sync requires an updated server and protocol 3 clients. The daemon owns this decision. Set
 `CROSSHEAD_HOT_SYNC_ENABLED=false` in its environment only for an intentional
 rollback to the previous hosted hook path.
+
+## Encrypted hot sync
+
+By default, choosing a synced profile lets the service read working memory. Linking it to an account lets the Work page show projects and session summaries. Local-only profiles keep their own memory on the device. **Encrypted hot sync** lets updated clients share recent work without giving the service the contents of their signed checkpoints.
+
+Run this preview with the local daemon running. It makes no change.
+
+```sh
+crosshead memory sync encrypt --profile work
+```
+
+1. Check the identity printed in the preview. The switch is one-way for all profiles using that public key on this service. Upgrade every client, stop the other devices and let outstanding sync finish. Old clients can still send readable requests before the server rejects them.
+2. Keep an encrypted backup of the profile configuration and matching secret file (normally `~/.crosshead/config/secrets/work.json`). Verify you can restore it on a trusted device. Never put the private key into the Work page, a support request or an agent prompt.
+3. Enable encryption and check migration progress.
+
+```sh
+crosshead memory sync encrypt --profile work --confirm-key-backup
+crosshead memory sync --profile work
+crosshead inspect --profile work
+```
+
+The client checks service support first. It then records the requirement before sending the activation request. The server locks out readable writes and hides Work details for that identity. The client verifies and encrypts existing signed sync documents in batches, including other profile names and reset markers. A failed connection or interrupted migration can leave some old rows readable in storage. Run the same confirmation again to resume. Check for `encryption: end_to_end` and zero remaining scopes. `heldReadableUploads` counts old queued uploads retained on this device. They stay local. After an offline restart the client reports `encryption_required` until it can verify the service again. An `encryption_required` status means the client has pinned the requirement and has yet to confirm completion. Local changes stay queued on failure.
+
+If a previous record fails signature verification, the client continues with the other records and reports the first affected namespace, scope and recovery ID. Verify the profile key and backups. Only if the record cannot be restored, repeat confirmation with `--quarantine-unverified <ID>`. This saves that exact untrusted revision to a private local file and replaces its remote copy with a signed, encrypted empty record. Protect the local file. Its contents are never imported. A different revision needs a new confirmation.
+
+Start the other upgraded clients with the same key and profile name. Check the status on each one before resuming work. If setup has not completed, repeat the confirmation there. A fresh device needs to learn this requirement from the service or be explicitly configured. The local setting survives restarts and blocks a fallback to the readable protocol. Keep hot sync enabled. Do not use the legacy rollback setting with encrypted profiles.
+
+### What changes on the web and on disk
+
+Work shows sync activity. Run `crosshead inspect` locally to see sessions and decisions. The browser never receives the agent signing key. The service sees the public identity, opaque namespaces and scopes, sizes, times and revision counters. It can delay delivery or withhold records. Previous plaintext backups, legacy storage, earlier project names, warm and cold archives, local files, explicit exports and separate tools are outside this migration. The local replica stays readable to your OS account. Encrypted mode suppresses new project-name suggestions and automatic warm and cold uploads on devices that have learned the setting.
+
+If you lose a device, stop Crosshead on the replacement, restore the matching profile configuration and secret from a trusted backup with owner-only permissions, and restart. If no device or backup has the original secret, account recovery cannot decrypt the remote copy. Export any available local history before replacing a profile. A new identity starts separate history. Compromise of the original secret can expose earlier encrypted documents.
+
+The client encrypts the signed envelope using AES-256-GCM with a random 96-bit nonce and a key derived with HKDF-SHA-256. The authenticated metadata binds the public key, namespace, scope, epoch, next revision and operation. An outer Schnorr signature lets the server verify the writer before committing. Clients verify the outer signature, authenticated encryption and inner signed document before merging. The original 128 KiB signed document limit still applies. Base64 and metadata increase the encrypted request size.
 
 ## What happens locally
 
@@ -240,7 +274,7 @@ inspectable under deterministic conflict variants. Explicit `supersedes` and
 `conflictsWith` references are preserved; disputed claims are withheld from
 automatic prompts. The client does not infer semantic contradictions from text.
 Hot retention remains bounded, so use the existing archive for permanent history.
-Signed hosted content is plaintext, not end-to-end encrypted.
+Default synced documents are signed and readable by the service. See [encrypted hot sync](#encrypted-hot-sync) for an alternative.
 
 ## Existing installations and rollback
 

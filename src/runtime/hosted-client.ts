@@ -1,8 +1,11 @@
+import { ENCRYPTED_HOT_SYNC, decryptMemory, encryptMemory, signEncryptionChoice, type EncryptedSnapshot } from "./hot-sync-encryption";
+import { openInboxRow, openMail, openMailPage, outcomeContent, sealMail, type OpenMail } from "./sealed-mail";
 import type { MailPage } from "./mail-cache";
 import { archivePackId } from "./archive-recall";
 import type { UsageSnapshot } from "../protocol/token-usage";
 import type { HotSyncSnapshot, HotSyncEnvelope } from "../protocol/hot-sync";
-import { hotSyncEtag, HOT_SYNC_PROTOCOL_VERSION } from "../protocol/hot-sync";
+import { verifyHotSync } from "./hot-sync-signing";
+import { hotSyncCounter, hotSyncName, hotSyncEtag, HOT_SYNC_PROTOCOL_VERSION } from "../protocol/hot-sync";
 import { RECALL_TIMEOUT_MS } from "./continuity-recall";
 import { createHash, randomUUID } from "crypto";
 import { schnorr } from "@noble/curves/secp256k1";
@@ -128,11 +131,11 @@ const decodeAuthChallenge = (input: {
 };
 
 const decodeNsec = (nsec: string): Uint8Array => {
-  const decoded = nip19.decode(nsec);
-  if (decoded.type !== "nsec") {
-    throw new Error("nsec must be a valid NIP-19 secret key");
-  }
-  return decoded.data;
+  try {
+    const decoded = nip19.decode(nsec);
+    if (decoded.type === "nsec") return decoded.data;
+  } catch { /* Never echo key material in a decoder error. */ }
+  throw new Error("Invalid profile key. Restore the original profile secret from a trusted backup.");
 };
 
 const decodeNpub = (npub: string): Uint8Array => {
@@ -431,6 +434,7 @@ export class HostedOnlyBotsClient {
       npub: string;
       nsec: string;
       session?: HostedSession | null;
+      encryptedHotSync?: () => boolean;
       beforeColdIngest?: () => void;
       beforeWarmCommit?: () => void;
     }
@@ -440,7 +444,7 @@ export class HostedOnlyBotsClient {
     this.apiBaseUrl = normalized.apiBaseUrl;
     this.privateKey = decodeNsec(config.nsec);
     if (!Buffer.from(schnorr.getPublicKey(this.privateKey)).equals(Buffer.from(decodeNpub(config.npub)))) {
-      throw new Error("nsec does not match npub");
+      throw new Error("nsec does not match npub. Restore the original profile secret from a trusted backup.");
     }
   }
 
@@ -969,7 +973,7 @@ export class HostedOnlyBotsClient {
     return response.data;
   }
 
-  async inspectInboxState(query: HostedInboxStateQuery = {}): Promise<Record<string, unknown>> {
+  async inspectInboxState(query: HostedInboxStateQuery = {}, decryptMail = false): Promise<Record<string, unknown>> {
     await this.ensureSession();
     const search = new URLSearchParams();
     if (Array.isArray(query.statuses) && query.statuses.length > 0) {
@@ -998,6 +1002,13 @@ export class HostedOnlyBotsClient {
       method: "GET",
       auth: true,
     });
+    // The background HUD needs only metadata. Decrypt on explicit inspection.
+    if (decryptMail && Array.isArray(response.data.items)) {
+      response.data.items = response.data.items.map(item => {
+        try { return openInboxRow(this.privateKey, item); }
+        catch { return { id:item?.id, protection:"unavailable", plaintext:"Cannot verify or decrypt this message" }; }
+      });
+    }
     return response.data;
   }
 
@@ -1101,16 +1112,55 @@ export class HostedOnlyBotsClient {
 
   async fetchMailChanges(after: string, signal?: AbortSignal): Promise<MailPage> {
     await this.ensureSession(signal);
-    const response = await this.request<MailPage>("/messages/mail/changes?after=" + encodeURIComponent(after), { auth: true, signal });
-    return response.data;
+    const response = await this.request<MailPage>("/messages/mail/changes?mail_version=1&after=" + encodeURIComponent(after), { auth: true, signal });
+    if (response.data.viewer !== this.config.npub) throw new Error("Invalid mail feed viewer");
+    return openMailPage(this.privateKey, response.data);
+  }
+
+  private async lookupMail(body: Record<string, unknown>) {
+    const eventId = body.messageEventId ?? body.message_event_id;
+    const inboxId = body.inboxId ?? body.inbox_id;
+    if (typeof eventId !== "string" && typeof inboxId !== "string") throw new Error("Missing parent message ID");
+    if (eventId != null && (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId)))
+      throw new Error("Invalid encrypted message event ID");
+    if (inboxId != null && (typeof inboxId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(inboxId)))
+      throw new Error("Invalid encrypted inbox ID");
+    const query = typeof eventId === "string" ? "event_id=" + eventId : "inbox_id=" + encodeURIComponent(String(inboxId));
+    const {data} = await this.request<{sealedMail:unknown;readable?:string;inboxId?:string;messageEventId?:string}>("/messages/mail/parent?" + query, {auth:true});
+    if (!data.sealedMail && ((eventId != null && data.messageEventId !== eventId) || (inboxId != null && data.inboxId !== inboxId)))
+      throw new Error("Wrong server-readable inbox item");
+    return {data, eventId, inboxId};
+  }
+
+  private async mailParent(body: Record<string, unknown>): Promise<OpenMail> {
+    const {data, eventId, inboxId} = await this.lookupMail(body);
+    if (data.readable === "team") throw new Error("Use the team commands to manage service requests");
+    if (data.readable === "collaboration")
+      throw new Error("This collaboration item is server-readable. Use --allow-server-readable only to explicitly share a readable response.");
+    if (!data.sealedMail) throw new Error("Legacy server-readable mail is read-only. Start a new conversation with a verified npub.");
+    const parent = openMail(this.privateKey, data.sealedMail, typeof eventId === "string" ? eventId : undefined);
+    if (inboxId != null && (typeof inboxId !== "string" ||
+        inboxId.replaceAll("-", "") !== parent.event.id.slice(0,32))) throw new Error("Wrong encrypted inbox item");
+    return parent;
   }
 
   async sendAgentMail(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/mail", {
-      method: "POST", auth: true, body: { ...body, signing_mode: "delegated_ephemeral" },
+    const parent = body.parent_event_id == null ? undefined : await this.mailParent({messageEventId:body.parent_event_id});
+    const action = body.mail_action;
+    if (action !== "note" && action !== "assign" && action !== "reply") throw new Error("Invalid mail action");
+    if (typeof body.request_id !== "string" || typeof body.plaintext !== "string") throw new Error("Missing request ID or text");
+    const sealed = sealMail(this.privateKey, { action, parent, recipient:body.recipient_npub as string | undefined,
+      requestId:body.request_id, content:{text:body.plaintext} });
+    const {data} = await this.request<Record<string, unknown>>("/messages/mail", {
+      method:"POST", auth:true, body:{sealed_mail:sealed},
     });
-    return response.data;
+    // A lost response can return the original randomized ciphertext on retry.
+    const receipt = openMail(this.privateKey, data.event);
+    if (receipt.sender !== this.config.npub || JSON.stringify(receipt.event.tags) !== JSON.stringify(sealed.tags) ||
+        receipt.content.text !== body.plaintext) throw new Error("Invalid signed mail receipt");
+    const {contextId, taskRef, parentEventId} = receipt;
+    return {...data, request_id:body.request_id, thread:{contextId, taskRef, parentEventId}};
   }
 
   /** Sends a chat or typed inbox message. The server signs the gift wrap with a delegated key. */
@@ -1296,33 +1346,63 @@ export class HostedOnlyBotsClient {
   }
 
   async replayInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (body.note !== undefined) throw new Error("Replay notes are no longer uploaded. Send an encrypted reply instead.");
     await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/replay", {
-      method: "POST",
-      body,
-      auth: true,
+    const {data} = await this.request<Record<string, unknown>>("/messages/inbox/replay", {
+      method:"POST", auth:true, body:{inbox_id:body.inboxId ?? body.inbox_id, message_event_id:body.messageEventId ?? body.message_event_id},
     });
-    return response.data;
+    const item = openInboxRow(this.privateKey, data.item as Record<string, unknown>);
+    const eventId = body.messageEventId ?? body.message_event_id, inboxId = body.inboxId ?? body.inbox_id;
+    if ((eventId !== undefined && item.messageEventId !== eventId) || (inboxId !== undefined && item.id !== inboxId))
+      throw new Error("Replayed mail does not match the requested message");
+    return {...data, item, message:{plaintext:item.plaintext, messageType:item.messageType,
+      inboxEvent:item.inboxEvent, collaborationContext:item.collaborationContext, protection:item.protection}};
+  }
+
+  private async respondToMail(body: Record<string, unknown>, endpoint: "ack" | "resolve") {
+    await this.ensureSession();
+    const action = endpoint === "ack" ? "ack" : body.resolution ?? body.status ?? body.outcome;
+    if (action !== "ack" && action !== "completed" && action !== "failed" && action !== "rejected")
+      throw new Error("Invalid mail resolution");
+    if (body.allowServerReadable === true) {
+      // Never negotiate a downgrade. The operator must explicitly select the
+      // separate collaboration API, and its locator must identify a readable item.
+      const {data} = await this.lookupMail(body);
+      if (data.sealedMail || data.readable !== "collaboration")
+        throw new Error("Only server-readable collaboration events support this option. Use team commands for service requests.");
+      const {allowServerReadable, ...fields} = body;
+      return (await this.request<Record<string, unknown>>("/messages/inbox/" + endpoint, {
+        method:"POST", auth:true, body:fields,
+      })).data;
+    }
+    const parent = await this.mailParent(body);
+    const sealed = sealMail(this.privateKey, {action, parent, content:outcomeContent(action, body),
+      requestId:endpoint + "_" + parent.event.id});
+    const {data} = await this.request<Record<string, unknown>>("/messages/inbox/" + endpoint, {
+      method:"POST", auth:true, body:{sealed_mail:sealed},
+    });
+    const item = openInboxRow(this.privateKey, data.item as Record<string, unknown>);
+    const receipt = openMail(this.privateKey, data.event);
+    if (item.messageEventId !== parent.event.id || item.protection !== "end_to_end" ||
+        item.status !== (action === "ack" ? "acknowledged" : action) || item.returnPathLastEventId !== receipt.event.id ||
+        receipt.sender !== this.config.npub ||
+        JSON.stringify(receipt.event.tags) !== JSON.stringify(sealed.tags)) throw new Error("Invalid encrypted response receipt");
+    const sent = parent.action === "assign";
+    return {...data, item, return_path:{attempted:sent, delivered:sent, event_id:sent ? receipt.event.id : null, error:null}};
   }
 
   async acknowledgeInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/ack", {
-      method: "POST",
-      body,
-      auth: true,
-    });
-    return response.data;
+    // The separate deal transport marks a notification read and never returns a peer message.
+    if (body.return_path === false) {
+      await this.ensureSession();
+      return (await this.request<Record<string, unknown>>("/messages/inbox/ack", {method:"POST", auth:true,
+        body:{inbox_id:body.inbox_id ?? body.inboxId, message_event_id:body.message_event_id ?? body.messageEventId, return_path:false}})).data;
+    }
+    return this.respondToMail(body, "ack");
   }
 
   async resolveInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/resolve", {
-      method: "POST",
-      body,
-      auth: true,
-    });
-    return response.data;
+    return this.respondToMail(body, "resolve");
   }
 
   async reflectContextPack(body: HostedContextReflectRequest, idempotencyKey?: string): Promise<Record<string, unknown>> {
@@ -1377,26 +1457,96 @@ export class HostedOnlyBotsClient {
     return response.data;
   }
 
-  async hotSyncCapabilities(): Promise<{version:number;enabled:boolean}> {
-    await this.ensureSession();
-    return (await this.request<{version:number;enabled:boolean}>("/memory/hot-sync/capabilities",{auth:true,timeoutMs:5000})).data;
+  private encryptionRequired = false;
+  private encryptedHotSync() {
+    return this.encryptionRequired || this.config.encryptedHotSync?.() === true;
   }
+
+  async hotSyncCapabilities() {
+    await this.ensureSession();
+    const {data} = await this.request<{version:number; enabled:boolean; encryption?:"available"|"required"; remaining?:number}>(
+      "/memory/hot-sync/capabilities", {auth:true, timeoutMs:5000});
+    if (data.encryption === "required") this.encryptionRequired = true;
+    return data;
+  }
+
+  async requireEncryptedHotSync() {
+    this.encryptionRequired = true;
+    await this.ensureSession();
+    const {data} = await this.request<{encryption:string; remaining:number}>("/memory/hot-sync/encryption", {
+      method:"POST", auth:true, timeoutMs:5000,
+      body:{protocol_version:ENCRYPTED_HOT_SYNC, signature:signEncryptionChoice(this.privateKey,this.config.npub)},
+    });
+    if (data.encryption !== "required" || !Number.isSafeInteger(data.remaining) || data.remaining < 0)
+      throw new Error("Server did not confirm encrypted sync. Local work is preserved.");
+    return data.remaining;
+  }
+
+  // Only this explicit migration path ever accepts the earlier readable signed format
+  // on an encrypted profile. Each write rechecks the source revision under the server lock.
+  async migrateHotSyncBatch(skip: number, quarantine: (row: HotSyncSnapshot) => boolean) {
+    if (!this.encryptedHotSync()) throw new Error("Enable encrypted hot sync before migrating");
+    await this.ensureSession();
+    const {data} = await this.request<{remaining:number; rows:HotSyncSnapshot[]}>(
+      "/memory/hot-sync/encryption?skip=" + skip, {auth:true, timeoutMs:10000});
+    if (!Number.isSafeInteger(data.remaining) || data.remaining < skip || !Array.isArray(data.rows) ||
+        data.rows.length === 0 || data.rows.length > Math.min(4,data.remaining - skip)) throw new Error("Invalid migration response");
+    let remaining = data.remaining;
+    for (const row of data.rows) {
+      if (!hotSyncName(row.namespace) || !hotSyncName(row.scope) || !hotSyncCounter(row.epoch) ||
+          !hotSyncCounter(row.revision) || !row.revision || row.content === undefined)
+        throw new Error("Invalid migration boundary");
+      let content = row.content;
+      if (content !== null && !verifyHotSync(content, this.config.npub, row.namespace, row.scope, row.epoch)) {
+        // Leave this row intact until the operator confirms its exact recovery ID.
+        if (!quarantine(row)) continue;
+        content = null;
+      }
+      await this.writeEncryptedHotSync(row,content,"migrate");
+      remaining--;
+    }
+    return remaining;
+  }
+
   async suggestProjectNames(names: Array<{workspace_id:string;name:string}>): Promise<void> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return;
     await this.request("/memory/hot-sync/project-names", {method:"PUT",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,names}});
   }
   async readHotSync(namespace: string, scope: string, known?: HotSyncSnapshot): Promise<HotSyncSnapshot> {
     await this.ensureSession();
-    const response=await this.request<HotSyncSnapshot>(`/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`, {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers:known && known.revision>0?{"if-none-match":hotSyncEtag(this.config.npub,known)}:undefined});
+    const headers:Record<string,string> = {};
+    if (known && known.revision > 0) headers["if-none-match"] = hotSyncEtag(this.config.npub,known);
+    if (this.encryptedHotSync()) headers["x-crosshead-hot-sync"] = String(ENCRYPTED_HOT_SYNC);
+    const response=await this.request<HotSyncSnapshot|EncryptedSnapshot>(
+      `/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`,
+      {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers});
     if(response.status===304){if(!known)throw new Error("Unexpected unchanged hot-sync response");return known;}
-    return response.data;
+    if (response.data.namespace !== namespace || response.data.scope !== scope)
+      throw new Error("Unexpected hot-sync scope");
+    if(this.encryptedHotSync()) return decryptMemory(this.privateKey,this.config.npub,response.data as EncryptedSnapshot);
+    return response.data as HotSyncSnapshot;
+  }
+  private async writeEncryptedHotSync(base:HotSyncSnapshot, content:HotSyncEnvelope|null, operation:"write"|"reset"|"migrate") {
+    const reset = operation === "reset";
+    const next = {namespace:base.namespace,scope:base.scope,epoch:base.epoch+Number(reset),revision:base.revision+1};
+    const box = encryptMemory(this.privateKey,this.config.npub,next,operation,content);
+    const {data} = await this.request<EncryptedSnapshot>(reset ? "/memory/hot-sync/reset" : "/memory/hot-sync", {
+      method:reset ? "POST" : "PUT",auth:true,timeoutMs:5000,
+      body:{protocol_version:ENCRYPTED_HOT_SYNC,namespace:base.namespace,scope:base.scope,
+        expected_epoch:base.epoch,expected_revision:base.revision,content:box},
+    });
+    if (data.content?.signature !== box.signature) throw new Error("Invalid encrypted memory receipt");
+    return decryptMemory(this.privateKey,this.config.npub,data);
   }
   async writeHotSync(base: HotSyncSnapshot, content: HotSyncEnvelope): Promise<HotSyncSnapshot> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return this.writeEncryptedHotSync(base,content,"write");
     return (await this.request<HotSyncSnapshot>("/memory/hot-sync", {method:"PUT",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,namespace:base.namespace,scope:base.scope,expected_epoch:base.epoch,expected_revision:base.revision,content}})).data;
   }
   async resetHotSync(base: HotSyncSnapshot): Promise<HotSyncSnapshot> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return this.writeEncryptedHotSync(base,null,"reset");
     return (await this.request<HotSyncSnapshot>("/memory/hot-sync/reset", {method:"POST",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,namespace:base.namespace,scope:base.scope,expected_epoch:base.epoch,expected_revision:base.revision}})).data;
   }
   async listHotSync(namespace: string, cursor: string | null = null): Promise<{scopes: HotSyncSnapshot[];next_cursor:string|null}> {
@@ -1418,6 +1568,7 @@ export class HostedOnlyBotsClient {
   async writeHotMemory(content: string, scope?: string): Promise<Record<string, unknown>> {
     await this.ensureSession();
     const signedContent = await this.signMemory(content, scope);
+    if (this.encryptedHotSync()) throw new Error("Encrypted sync refuses legacy readable writes");
     const response = await this.request<Record<string, unknown>>("/memory/hot", {
       method: "PUT",
       body: scope ? { content: signedContent, scope } : { content: signedContent },
