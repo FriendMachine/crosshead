@@ -2884,6 +2884,10 @@ export class RuntimeLifecycleManager {
     return current;
   }
 
+  heldUploadCount(profileName: string): number {
+    return this.loadQueueState().items.filter(item => item.profileName === profileName).length;
+  }
+
   private loadQueueState(): RuntimeQueueState {
     return normalizeQueueState(parseJsonFile(queueFile(this.deps.paths.state), { items: [], processedEventIds: [] }));
   }

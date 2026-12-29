@@ -274,16 +274,16 @@ export class HotSyncManager {
 	}
 
 	async enableEncryption(confirmed: boolean, quarantineId?: string) {
+		if (isLocalOnlyRuntimeProfile({apiBase:this.config.origin})) throw new Error("Local-only profiles do not sync");
 		const effects = {
 			identity:this.config.npub,
 			scope:"All synced profiles using this key on this service. This change is one-way.",
 			work:"Work will show activity only. Read recent sessions with crosshead inspect on a trusted device.",
 			keys:"Back up the original profile secret securely. Losing every copy makes hosted encrypted memory unrecoverable.",
 			migration:"Upgrade or stop all other clients first. Earlier readable copies can remain in backups, legacy memory and archives.",
-			archives:"Automatic warm and cold uploads stop on this device. Separate exports and paid tools can still send readable data.",
+			archives:"Automatic warm and cold uploads stop on this device. Earlier queued uploads stay local. Other devices can still upload readable archives until upgraded and configured. Separate exports and paid tools can still send readable data.",
 		};
 		if (!confirmed) return {...effects, confirmed:false, next:"Run memory sync encrypt --confirm-key-backup after making a backup."};
-		if (isLocalOnlyRuntimeProfile({apiBase:this.config.origin})) throw new Error("Local-only profiles do not sync");
 		if (this.changingEncryption) throw new Error("Encryption setup is already running");
 		this.changingEncryption = true;
 		const invalid: string[] = [];
@@ -301,7 +301,8 @@ export class HotSyncManager {
 			this.remaining = null;
 			this.remaining = await this.client.requireEncryptedHotSync();
 			// Bounded batches can be resumed after a crash, conflict, timeout or lost receipt.
-			for (let batch=0; this.remaining > invalid.length && batch < Math.ceil(HOT_SYNC_MAX_SCOPES/4) && !this.stopped; batch++) {
+			while (this.remaining > invalid.length && !this.stopped) {
+				const before: number = this.remaining - invalid.length;
 				this.remaining = await this.client.migrateHotSyncBatch(invalid.length, row => {
 					const id = createHash("sha256").update(JSON.stringify([this.config.npub, row])).digest("hex");
 					if (id !== quarantineId) {
@@ -315,6 +316,7 @@ export class HotSyncManager {
 					quarantined.push(file);
 					return true;
 				});
+				if (this.remaining - invalid.length >= before) throw new Error("Migration made no progress");
 			}
 			if (this.remaining) throw new Error("Migration incomplete");
 			const verified = await this.client.hotSyncCapabilities();

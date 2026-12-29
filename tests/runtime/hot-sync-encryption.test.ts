@@ -112,6 +112,19 @@ describe("encrypted hot-sync transport", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+  it("binds the response to the requested namespace and scope before accepting a reset", async () => {
+    const client = new HostedOnlyBotsClient({ apiBase:"https://example.com",npub,nsec,encryptedHotSync:()=>true });
+    const transport = client as any;
+    vi.spyOn(transport,"ensureSession").mockResolvedValue(undefined);
+    const request = vi.spyOn(transport,"request");
+    const reset = { ...next,content:encryptMemory(key,npub,next,"reset",null) };
+    for (const data of [reset,{ ...next,epoch:0,revision:0,content:null }]) {
+      request.mockResolvedValue({status:200,data});
+      await expect(client.readHotSync(next.namespace,"other")).rejects.toThrow(/Unexpected hot-sync scope/);
+      await expect(client.readHotSync("other",next.scope)).rejects.toThrow(/Unexpected hot-sync scope/);
+    }
+  });
+
   it("passes backup confirmation only for the explicit flag", async () => {
     const invoke = vi.spyOn(LocalRuntimeClient.prototype, "hotSyncControl").mockResolvedValue({});
     try {

@@ -1490,7 +1490,7 @@ export class HostedOnlyBotsClient {
     const {data} = await this.request<{remaining:number; rows:HotSyncSnapshot[]}>(
       "/memory/hot-sync/encryption?skip=" + skip, {auth:true, timeoutMs:10000});
     if (!Number.isSafeInteger(data.remaining) || data.remaining < skip || !Array.isArray(data.rows) ||
-        data.rows.length !== Math.min(4,data.remaining - skip)) throw new Error("Invalid migration response");
+        data.rows.length === 0 || data.rows.length > Math.min(4,data.remaining - skip)) throw new Error("Invalid migration response");
     let remaining = data.remaining;
     for (const row of data.rows) {
       if (!hotSyncName(row.namespace) || !hotSyncName(row.scope) || !hotSyncCounter(row.epoch) ||
