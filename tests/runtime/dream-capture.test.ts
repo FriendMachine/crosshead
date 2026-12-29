@@ -1,3 +1,4 @@
+import { pinEncryptedHotSync } from "../../src/runtime/hot-sync-privacy";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -62,6 +63,23 @@ function harness(mode: RuntimeLifecycleMemoryMode = "assist") {
 }
 
 describe("scheduled dreaming from hot-sync turns", () => {
+	it("prevents automatic readable archives of encrypted turns and holds outstanding uploads locally", async () => {
+		const h = harness("auto");
+		await h.lifecycle.handleEvent(h.event);
+		const queued = h.queue().length;
+		expect(queued).toBeGreaterThan(0);
+		pinEncryptedHotSync(h.paths.state,h.profile.apiBase,h.profile.npub);
+		h.profile.features.autoWarmPromotion = true;
+		expect(await h.command("status")).toMatchObject({enabled:false, reason:expect.stringContaining("Encrypted")});
+		await h.lifecycle.handleEvent({...h.event,turnId:"encrypted"});
+		await h.lifecycle.flushDueItems();
+		expect(h.upload).not.toHaveBeenCalled();
+		expect(h.reflect).not.toHaveBeenCalled();
+		expect(h.queue()).toHaveLength(queued);
+		vi.stubEnv("CROSSHEAD_HOT_SYNC_ENABLED","false");
+		await expect(h.lifecycle.handleEvent({...h.event,turnId:"legacy"})).rejects.toThrow(/Encrypted memory/);
+	});
+
 	it("keeps assist opt-in local and sends only one bounded outcome per turn across Stop, restart and replay", async () => {
 		const h = harness();
 		expect(await h.command("status")).toMatchObject({ enabled: false, reason: expect.stringContaining("Assist") });

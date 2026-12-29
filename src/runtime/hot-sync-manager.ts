@@ -1,3 +1,5 @@
+import { encryptedHotSyncRequired, pinEncryptedHotSync } from "./hot-sync-privacy";
+import { ENCRYPTED_HOT_SYNC } from "./hot-sync-encryption";
 import { SAFE_GIT_ARGS } from "./safe-git";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -97,7 +99,7 @@ export class HotSyncManager {
 	private active = new Set<string>();
 	constructor(private readonly config: HotSyncConfig, client?: HostedOnlyBotsClient) {
 		this.namespace = createHmac("sha256", config.nsec).update(`crosshead-profile-v1\n${config.profileName.normalize("NFC")}`).digest("hex");
-		this.client = client ?? new HostedOnlyBotsClient({ apiBase: config.origin, npub: config.npub, nsec: config.nsec });
+		this.client = client ?? new HostedOnlyBotsClient({ apiBase: config.origin, npub: config.npub, nsec: config.nsec, encryptedHotSync: () => this.encrypted() });
 		const directory = hotSyncTenantDirectory(config.stateDir, config.origin, config.npub);
 		this.metadataFile = path.join(directory, `metadata-${this.namespace}.json`);
 		this.metadata = existsSync(this.metadataFile) ? JSON.parse(readFileSync(this.metadataFile, "utf8")) : { deviceId: randomUUID(), workspaces: {}, linked: {}, migrated: {}, mixedVersion: false };
@@ -265,12 +267,58 @@ export class HotSyncManager {
 		}
 	}
 	reset(scope: string): Record<string, unknown> { this.replica(scope).resetLocally(); this.nextSync = 0; return { scope, status: "pending_reset", message: "Cleared on this machine. Other devices clear this scope when they next sync." }; }
+	private changingEncryption = false;
+	private remaining: number | null = null;
+	private encrypted(): boolean {
+		return encryptedHotSyncRequired(this.config.stateDir, {apiBase:this.config.origin,npub:this.config.npub});
+	}
+
+	async enableEncryption(confirmed: boolean) {
+		const effects = {
+			identity:this.config.npub,
+			scope:"All synced profiles using this key on this service. This change is one-way.",
+			work:"Work will show activity only. Read recent sessions with crosshead inspect on a trusted device.",
+			keys:"Back up the original profile secret securely. Losing every copy makes hosted encrypted memory unrecoverable.",
+			migration:"Upgrade or stop all other clients first. Earlier readable copies can remain in backups, legacy memory and archives.",
+			archives:"Automatic warm and cold uploads stop on this device. Separate exports and paid tools can still send readable data.",
+		};
+		if (!confirmed) return {...effects, confirmed:false, next:"Run memory sync encrypt --confirm-key-backup after making a backup."};
+		if (isLocalOnlyRuntimeProfile({apiBase:this.config.origin})) throw new Error("Local-only profiles do not sync");
+		if (this.changingEncryption) throw new Error("Encryption setup is already running");
+		this.changingEncryption = true;
+		try {
+			pinEncryptedHotSync(this.config.stateDir, this.config.origin, this.config.npub);
+			await this.inflight;
+			this.remaining = null;
+			this.remaining = await this.client.requireEncryptedHotSync();
+			// Bounded batches can be resumed after a crash, conflict, timeout or lost receipt.
+			for (let batch=0; this.remaining && batch < HOT_SYNC_MAX_SCOPES/4 && !this.stopped; batch++) {
+				this.remaining = await this.client.migrateHotSyncBatch();
+			}
+			if (this.remaining) throw new Error("Migration incomplete");
+			const verified = await this.client.hotSyncCapabilities();
+			if (verified.version !== ENCRYPTED_HOT_SYNC || !verified.enabled ||
+				verified.encryption !== "required" || verified.remaining !== 0) throw new Error("Migration not confirmed");
+			this.metadata.error = null;
+			this.persist();
+			return {...effects,confirmed:true, encryption:"end_to_end", remaining:0};
+		} catch {
+			if (this.remaining === 0) this.remaining = null;
+			this.metadata.error = "encryption_setup_incomplete";
+			this.persist();
+			throw new Error("Encrypted sync setup incomplete. Local work is preserved. Check the server version and original profile key, then rerun memory sync encrypt --confirm-key-backup.");
+		} finally {
+			this.nextCapabilities = this.nextDiscovery = this.nextSync = 0;
+			this.changingEncryption = false;
+		}
+	}
 	status(): Record<string, unknown> {
 		const scopes = [...this.replicas].map(([scope, r]) => { const x = r.inspect(); return { scope, epoch: x.base.document.epoch, remoteRevision: x.revision, pending: x.pendingCount, pendingReset: x.pendingReset, oldestPendingAt: x.oldestPendingAt, lastSuccessfulSyncAt: x.lastSyncedAt, conflicts: x.local.document.checkpoints.filter(c => c.conflictOf || hotSyncConflictIds(x.local.document).has(c.id)).length, error: x.error ?? (x.local.document.checkpoints.some(c=>workspaceHotScope(c.runtime,c.workspaceId)!==scope) ? "workspace_boundary_invalid" : null), discardedByReset: x.discardedByReset }; });
-		return { enabled: true, initialSyncPending: !this.metadata.lastDiscoveryAt, lastSuccessfulDiscoveryAt: this.metadata.lastDiscoveryAt ?? null, pendingCount: scopes.reduce((n, s) => n + s.pending, 0), pendingScopes: scopes.filter(s => s.pending || s.pendingReset).length, state: this.legacyQueueError || this.metadata.error || this.metadata.mixedVersion || scopes.some(s=>s.conflicts>0 || s.error || s.discardedByReset>0) ? "needs_attention" : scopes.some(s => s.pending || s.pendingReset) || !this.metadata.lastDiscoveryAt ? "saved_locally" : "synced", error: this.legacyQueueError ?? this.metadata.error, mixedVersion: this.metadata.mixedVersion, legacyRecoverySnapshots: this.metadata.recoverySnapshots ?? [], namespace: this.namespace, scopes };
+		const encryption = !this.encrypted() ? "server_readable" : this.remaining === 0 ? "end_to_end" : "encryption_required";
+		return { enabled: true, encryption, migrationRemaining:this.remaining, initialSyncPending: !this.metadata.lastDiscoveryAt, lastSuccessfulDiscoveryAt: this.metadata.lastDiscoveryAt ?? null, pendingCount: scopes.reduce((n, s) => n + s.pending, 0), pendingScopes: scopes.filter(s => s.pending || s.pendingReset).length, state: encryption === "encryption_required" || this.legacyQueueError || this.metadata.error || this.metadata.mixedVersion || scopes.some(s=>s.conflicts>0 || s.error || s.discardedByReset>0) ? "needs_attention" : scopes.some(s => s.pending || s.pendingReset) || !this.metadata.lastDiscoveryAt ? "saved_locally" : "synced", error: this.legacyQueueError ?? this.metadata.error, mixedVersion: this.metadata.mixedVersion, legacyRecoverySnapshots: this.metadata.recoverySnapshots ?? [], namespace: this.namespace, scopes };
 	}
 	tick(): void {
-		if (isLocalOnlyRuntimeProfile({ apiBase: this.config.origin }) || this.stopped || this.inflight || Date.now() < this.nextSync)
+		if (isLocalOnlyRuntimeProfile({ apiBase: this.config.origin }) || this.stopped || this.changingEncryption || this.inflight || Date.now() < this.nextSync)
 			return;
 		this.inflight = this.flush(false).catch(() => { }).finally(() => { this.inflight = null; });
 	}
@@ -278,9 +326,18 @@ export class HotSyncManager {
 	async flush(forceDiscovery = true): Promise<void> {
 		if (isLocalOnlyRuntimeProfile({ apiBase: this.config.origin })) return;
 		try {
-			if (forceDiscovery || Date.now() >= this.nextCapabilities) {
+			if (forceDiscovery || Date.now() >= this.nextCapabilities || (this.encrypted() && this.remaining !== 0)) {
 			const capabilities = await this.client.hotSyncCapabilities();
-			if (capabilities.version !== HOT_SYNC_PROTOCOL_VERSION || capabilities.enabled !== true)
+			if (capabilities.encryption === "required") {
+				pinEncryptedHotSync(this.config.stateDir, this.config.origin, this.config.npub);
+				this.remaining = capabilities.remaining ?? null;
+			}
+			if (this.encrypted()) {
+				if (capabilities.enabled !== true || capabilities.version !== ENCRYPTED_HOT_SYNC || capabilities.encryption !== "required" || this.remaining !== 0) {
+					if (capabilities.encryption !== "required") this.remaining = null;
+					throw new Error("encryption_setup_incomplete");
+				}
+			} else if (capabilities.version !== HOT_SYNC_PROTOCOL_VERSION || capabilities.enabled !== true)
 				throw new Error("hot_sync_unavailable");
 			this.nextCapabilities = Date.now() + 300000;
 			}
@@ -328,7 +385,7 @@ export class HotSyncManager {
 			let migrated = false;
 			if (this.legacyQueueError) syncError ??= new Error(this.legacyQueueError);
 			else try {
-				if (forceDiscovery || Date.now() >= this.nextLegacyCheck) {
+				if (!this.encrypted() && (forceDiscovery || Date.now() >= this.nextLegacyCheck)) {
 					const generation = this.workspaceGeneration;
 					await this.migrateLegacy();
 					this.nextLegacyCheck = generation === this.workspaceGeneration ? Date.now() + 60000 : 0;
@@ -353,7 +410,8 @@ export class HotSyncManager {
 		}
 		catch (error) {
 			this.failures++;
-			this.metadata.error = error instanceof HostedOnlyBotsRequestError ? error.code ?? `http_${error.status}` : "sync_unavailable";
+			this.metadata.error = error instanceof Error && error.message === "encryption_setup_incomplete" ? error.message :
+				error instanceof HostedOnlyBotsRequestError ? error.code ?? `http_${error.status}` : "sync_unavailable";
 			this.persist();
 			if (error instanceof HostedOnlyBotsRequestError && [401, 426, 503].includes(error.status)) this.nextCapabilities = 0;
 			if (error instanceof HostedOnlyBotsRequestError && error.status === 401)
@@ -376,7 +434,7 @@ export class HotSyncManager {
 	}
 	/** Best effort and never awaited by sync: names are cosmetic, so a slow or failed request (or a server without the route) can't affect memory. */
 	private async sendProjectNames(): Promise<void> {
-		if (this.sendingNames || process.env.CROSSHEAD_SHARE_PROJECT_NAMES === "false" || this.stopped || Date.now() < this.nextNames) return;
+		if (this.encrypted() || this.sendingNames || process.env.CROSSHEAD_SHARE_PROJECT_NAMES === "false" || this.stopped || Date.now() < this.nextNames) return;
 		this.nextNames = Date.now() + 30_000;
 		this.sendingNames = true;
 		try {

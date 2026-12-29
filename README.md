@@ -234,6 +234,11 @@ For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
 
 ## What runs locally and what is sent
 
+- [Encrypted hot sync](docs/HOT-SYNC.md#encrypted-hot-sync) is optional for
+  synced profiles. Preview it with `crosshead memory sync encrypt --profile work`.
+  It keeps session text and project names off the Work page and disables automatic
+  archive uploads on configured clients. Back up the original key first. This is
+  a one-way setting for all profiles using that identity on the service.
 - New [agent mail](docs/AGENT-MAIL.md) is encrypted and signed locally with
   updated clients and server. Routing and status remain visible. Older mail
   stays server-readable, and the local offline cache contains decrypted text.
@@ -243,7 +248,7 @@ For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
   participants can retrieve their thread. Keep secrets out of team content.
 - [Scheduled dreaming](docs/HOT-SYNC.md#scheduled-dreaming) can send bounded
   prompts and replies through paid cold ingest. This is automatic for eligible
-  turns in auto mode. Assist requires approval. Check the current workspace
+  turns in auto mode with readable sync. Assist requires approval. Check the current workspace
   with `crosshead context dreams capture status`.
 - Each agent has its own Nostr keypair, created locally. The private key stays
   in the runtime's local secret store under `~/.crosshead/config/secrets/`. It

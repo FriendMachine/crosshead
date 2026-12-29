@@ -1,3 +1,4 @@
+import { ENCRYPTED_HOT_SYNC, decryptMemory, encryptMemory, signEncryptionChoice, type EncryptedSnapshot } from "./hot-sync-encryption";
 import { openInboxRow, openMail, openMailPage, outcomeContent, sealMail, type OpenMail } from "./sealed-mail";
 import type { MailPage } from "./mail-cache";
 import { archivePackId } from "./archive-recall";
@@ -432,6 +433,7 @@ export class HostedOnlyBotsClient {
       npub: string;
       nsec: string;
       session?: HostedSession | null;
+      encryptedHotSync?: () => boolean;
       beforeColdIngest?: () => void;
       beforeWarmCommit?: () => void;
     }
@@ -1427,26 +1429,83 @@ export class HostedOnlyBotsClient {
     return response.data;
   }
 
-  async hotSyncCapabilities(): Promise<{version:number;enabled:boolean}> {
-    await this.ensureSession();
-    return (await this.request<{version:number;enabled:boolean}>("/memory/hot-sync/capabilities",{auth:true,timeoutMs:5000})).data;
+  private encryptionRequired = false;
+  private encryptedHotSync() {
+    return this.encryptionRequired || this.config.encryptedHotSync?.() === true;
   }
+
+  async hotSyncCapabilities() {
+    await this.ensureSession();
+    const {data} = await this.request<{version:number; enabled:boolean; encryption?:"available"|"required"; remaining?:number}>(
+      "/memory/hot-sync/capabilities", {auth:true, timeoutMs:5000});
+    if (data.encryption === "required") this.encryptionRequired = true;
+    return data;
+  }
+
+  async requireEncryptedHotSync() {
+    this.encryptionRequired = true;
+    await this.ensureSession();
+    const {data} = await this.request<{encryption:string; remaining:number}>("/memory/hot-sync/encryption", {
+      method:"POST", auth:true, timeoutMs:5000,
+      body:{protocol_version:ENCRYPTED_HOT_SYNC, signature:signEncryptionChoice(this.privateKey,this.config.npub)},
+    });
+    if (data.encryption !== "required" || !Number.isSafeInteger(data.remaining) || data.remaining < 0)
+      throw new Error("Server did not confirm encrypted sync. Local work is preserved.");
+    return data.remaining;
+  }
+
+  // Only this explicit migration path ever accepts the earlier readable signed format
+  // on an encrypted profile. Each write rechecks the source revision under the server lock.
+  async migrateHotSyncBatch() {
+    if (!this.encryptedHotSync()) throw new Error("Enable encrypted hot sync before migrating");
+    await this.ensureSession();
+    const {data} = await this.request<{remaining:number; rows:HotSyncSnapshot[]}>("/memory/hot-sync/encryption", {auth:true,timeoutMs:10000});
+    if (!Number.isSafeInteger(data.remaining) || data.remaining < 0 || !Array.isArray(data.rows) ||
+        data.rows.length !== Math.min(4,data.remaining)) throw new Error("Invalid migration response");
+    for (const row of data.rows) {
+      if (!Number.isSafeInteger(row.revision) || row.revision < 1) throw new Error("Invalid migration revision");
+      await this.writeEncryptedHotSync(row,row.content,"migrate");
+    }
+    return data.remaining - data.rows.length;
+  }
+
   async suggestProjectNames(names: Array<{workspace_id:string;name:string}>): Promise<void> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return;
     await this.request("/memory/hot-sync/project-names", {method:"PUT",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,names}});
   }
   async readHotSync(namespace: string, scope: string, known?: HotSyncSnapshot): Promise<HotSyncSnapshot> {
     await this.ensureSession();
-    const response=await this.request<HotSyncSnapshot>(`/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`, {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers:known && known.revision>0?{"if-none-match":hotSyncEtag(this.config.npub,known)}:undefined});
+    const headers:Record<string,string> = {};
+    if (known && known.revision > 0) headers["if-none-match"] = hotSyncEtag(this.config.npub,known);
+    if (this.encryptedHotSync()) headers["x-crosshead-hot-sync"] = String(ENCRYPTED_HOT_SYNC);
+    const response=await this.request<HotSyncSnapshot|EncryptedSnapshot>(
+      `/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`,
+      {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers});
     if(response.status===304){if(!known)throw new Error("Unexpected unchanged hot-sync response");return known;}
-    return response.data;
+    if(this.encryptedHotSync()) return decryptMemory(this.privateKey,this.config.npub,response.data as EncryptedSnapshot);
+    return response.data as HotSyncSnapshot;
+  }
+  private async writeEncryptedHotSync(base:HotSyncSnapshot, content:HotSyncEnvelope|null, operation:"write"|"reset"|"migrate") {
+    const reset = operation === "reset";
+    const next = {namespace:base.namespace,scope:base.scope,epoch:base.epoch+Number(reset),revision:base.revision+1};
+    const box = encryptMemory(this.privateKey,this.config.npub,next,operation,content);
+    const {data} = await this.request<EncryptedSnapshot>(reset ? "/memory/hot-sync/reset" : "/memory/hot-sync", {
+      method:reset ? "POST" : "PUT",auth:true,timeoutMs:5000,
+      body:{protocol_version:ENCRYPTED_HOT_SYNC,namespace:base.namespace,scope:base.scope,
+        expected_epoch:base.epoch,expected_revision:base.revision,content:box},
+    });
+    if (data.content?.signature !== box.signature) throw new Error("Invalid encrypted memory receipt");
+    return decryptMemory(this.privateKey,this.config.npub,data);
   }
   async writeHotSync(base: HotSyncSnapshot, content: HotSyncEnvelope): Promise<HotSyncSnapshot> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return this.writeEncryptedHotSync(base,content,"write");
     return (await this.request<HotSyncSnapshot>("/memory/hot-sync", {method:"PUT",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,namespace:base.namespace,scope:base.scope,expected_epoch:base.epoch,expected_revision:base.revision,content}})).data;
   }
   async resetHotSync(base: HotSyncSnapshot): Promise<HotSyncSnapshot> {
     await this.ensureSession();
+    if (this.encryptedHotSync()) return this.writeEncryptedHotSync(base,null,"reset");
     return (await this.request<HotSyncSnapshot>("/memory/hot-sync/reset", {method:"POST",auth:true,timeoutMs:5000,body:{protocol_version:HOT_SYNC_PROTOCOL_VERSION,namespace:base.namespace,scope:base.scope,expected_epoch:base.epoch,expected_revision:base.revision}})).data;
   }
   async listHotSync(namespace: string, cursor: string | null = null): Promise<{scopes: HotSyncSnapshot[];next_cursor:string|null}> {
@@ -1468,6 +1527,7 @@ export class HostedOnlyBotsClient {
   async writeHotMemory(content: string, scope?: string): Promise<Record<string, unknown>> {
     await this.ensureSession();
     const signedContent = await this.signMemory(content, scope);
+    if (this.encryptedHotSync()) throw new Error("Encrypted sync refuses legacy readable writes");
     const response = await this.request<Record<string, unknown>>("/memory/hot", {
       method: "PUT",
       body: scope ? { content: signedContent, scope } : { content: signedContent },
