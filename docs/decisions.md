@@ -1,12 +1,14 @@
 # Keep the reason for a project choice
 
-Run `crosshead decide` from the project, with its daemon running. The default is a preview. Inspect the proposed record, signer, project, profile and evidence before adding `--approve` to the same command. Only use `--origin user` for an actual user direction. A system observation uses `--origin observation`. An inference stays a proposal. No checkpoint or model suggestion automatically approves a choice.
+Run `crosshead decide` from the project, with its daemon running. The default is a preview. Inspect the proposed record, signer, project, profile and evidence before running `crosshead decide approve` in the same project. Only use `--origin user` for an actual user direction. A system observation uses `--origin observation`. An inference stays a proposal. No checkpoint or model suggestion automatically approves a choice.
 
 ```sh
 crosshead decide "Keep polling" --rejected webhook \
   --because "The vendor dropped events" --revisit-if "Replay tests pass" \
   --scope "sync latency,webhook,src/sync.ts" --origin observation \
   --evidence "src/sync.ts,ref:issue-42" --revision v2
+crosshead decide approve
+crosshead decide export
 crosshead decide list
 crosshead decide show <id>
 crosshead decide revisit <id> --reaffirm --because "Two gaps remain" \
@@ -16,6 +18,18 @@ crosshead decide revisit <id> --supersede "Use webhooks" \
 crosshead decide revisit <id> --exception "Use the fallback" --for-host codex \
   --because "This host cannot receive events" --origin user
 ```
+
+## Approve a preview
+
+A preview stays in the local daemon’s memory for 30 minutes or until it restarts. Each profile can have up to 64 pending previews. Approval signs the reviewed record once. It also works for revisits. A changed evidence hash, project binding or superseded parent requires a fresh preview. When agents are active, prefer the ID to select the exact preview. If previews overlap, use `crosshead decide approve <preview-id>` with the exact ID you reviewed, even after approving another preview. Keep the same project, runtime home and profile selectors.
+
+Without an origin, a preview is a proposal. To confirm its basis explicitly, run `crosshead decide approve --origin user` for your direction or `crosshead decide approve --origin observation` for a verified observation. You cannot change an existing explicit origin during approval. The original command with `--approve` and an explicit origin still works.
+
+## Export to Markdown
+
+Run `crosshead decide export` to create `DECISIONS.md` at the project root. Run `crosshead decide export --force` to replace the entire file, including manual edits. The file is a one-time snapshot. Crosshead never updates it automatically. It includes all saved revisions, conflicts, host exceptions, reasons and evidence references. It omits pending previews, file contents and signer details. Review the text for private information before committing it. Keep `crosshead decide list` JSON if you need the full metadata.
+
+## Project and storage
 
 Use `--home`, `--profile` and `--workspace-root` to select the installation, identity and project. Use `--host` to disambiguate different project bindings. A host exception leaves other hosts alone. Revisit the latest ID. If two machines disagree, inspect both and use `--resolve <other-id>` on a revisit to explicitly reconcile the tips. Neither timestamp wins. A record's origin is the local signer's account of its basis, not proof that another person authorized an action.
 

@@ -23,7 +23,7 @@ import { dealFromCli, dealHelpLines } from "./cli/deal";
 import { verifyFromCli } from "./cli/verify";
 import { profileFromCli, profileHelpLines } from "./cli/profile";
 import { lessonFromCli, lessonHelpLine } from "./cli/lesson";
-import { decideFromCli, decideHelpLine } from "./cli/decide";
+import { decideFromCli, decideHelpLine, decideShortcuts } from "./cli/decide";
 import { rememberFromCli, rememberHelpLine } from "./cli/remember";
 import { inspectFromCli, inspectHelpLine } from "./cli/inspect";
 import { memoryFromCli, workspaceFromCli } from "./cli/memory";
@@ -145,6 +145,7 @@ const generalHelpLines = (): string[] => [
 		"crosshead usage --all-profiles [--home <path>] [--json]",
 		rememberHelpLine,
 		decideHelpLine,
+		...decideShortcuts,
 		lessonHelpLine,
 		"crosshead memory failed [list | retry <id> | discard <id>] [--profile <name>] [--home <path>]",
 		"crosshead memory sync [--home <path>] [--profile <name>]",

@@ -1,4 +1,5 @@
 import { checkBasis, makeBasis, parseBasis, type FindingBasis } from "./finding-basis";
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { getHotSyncManager, hotSyncEnabled, type HotSyncConfig } from "./hot-sync-manager";
@@ -119,6 +120,23 @@ function view(all: Decision[], d: Decision) {
   return { ...d, status };
 }
 
+// Daemon-local only. Each manager belongs to one runtime home, service, signer and profile.
+// Keep the checkout path as well as the sync identity (linked checkouts can share history).
+type Pending = { workspace: string; project: string; record: Decision; expires: number; needsId: boolean };
+const previews = new WeakMap<ReturnType<typeof getHotSyncManager>, Map<string, Pending>>();
+const previewLifetime = 30 * 60 * 1000;
+
+function pendingFor(manager: ReturnType<typeof getHotSyncManager>, now: number) {
+  let pending = previews.get(manager);
+  if (!pending) previews.set(manager, pending = new Map());
+  for (const [id, item] of pending) if (item.expires <= now) pending.delete(id);
+  return pending;
+}
+
+function sameContent(a: Decision, b: Decision) {
+  return isDeepStrictEqual({...a, id:b.id, date:b.date}, b);
+}
+
 export function decisionControl(config: HotSyncConfig, workspace: string, input: Record<string, unknown>, now = new Date()): Record<string, unknown> {
   if (!workspace.startsWith("repo:") || !path.isAbsolute(workspace.slice(5))) throw new Error("Expected a project root");
   const all = readDecisions(config, workspace);
@@ -134,6 +152,64 @@ export function decisionControl(config: HotSyncConfig, workspace: string, input:
     const d = find(input.id);
     return { signedBy, history:[...all].reverse().filter(x => rootOf(all,x).id === rootOf(all,d).id).map(describe) };
   }
+  const manager = getHotSyncManager(config);
+  const pending = pendingFor(manager, now.getTime());
+  const project = manager.identify(workspace);
+  const local = [...pending.values()].filter(item => item.workspace === workspace);
+  for (const item of local) if (item.project !== project) pending.delete(item.record.id);
+  const current = local.filter(item => item.project === project);
+  let selected: Decision | undefined;
+  if (input.action === "approve") {
+    const candidates = current.filter(item => input.id === undefined || input.id === item.record.id);
+    if (!candidates.length) throw new Error("No matching pending preview in this project and profile. Preview again.");
+    if (input.id === undefined && candidates.some(item => item.needsId))
+      throw new Error("Multiple previews. Use crosshead decide approve <id> with the reviewed preview ID.");
+    const item = candidates[0];
+    selected = item.record;
+    if (selected.origin !== "proposal" && input.origin !== undefined && input.origin !== selected.origin)
+      throw new Error("Cannot change a preview's origin. Preview again.");
+    if (selected.origin === "proposal" && input.origin !== "user" && input.origin !== "observation")
+      throw new Error("Confirm this proposal with --origin user or observation.");
+    // Revalidate ancestry, policy and evidence through the ordinary save path. Never merge CLI edits.
+    input = { ...selected, approve:true, origin:input.origin ?? selected.origin,
+      parent:selected.parents[0], resolve:selected.parents.slice(1),
+      kind:selected.basis?.kind, verifiedBy:selected.basis?.method };
+  }
+  let record: Decision;
+  try {
+    record = buildDecision(all, workspace, input, now, find);
+    if (selected && !sameContent({...selected, origin:record.origin}, record))
+      throw new Error("Decision evidence or content changed. Preview again.");
+  } catch (error) {
+    // A stale preview must not make a fresh one ambiguous. Capture failures below remain retryable.
+    if (selected) pending.delete(selected.id);
+    throw error;
+  }
+  if (selected) record = {...record, id:selected.id, date:selected.date};
+  const preview = { ...record, workspace, signedBy, profile:config.profileName,
+    storage:isLocalOnlyRuntimeProfile({apiBase:config.origin}) ? "local" : "signed hot sync" };
+  if (input.approve !== true) {
+    const match = current.find(item => sameContent(item.record, record));
+    if (match) return { ...preview, ...structuredClone(match.record), saved:false, expiresAt:new Date(match.expires).toISOString() };
+    if (pending.size >= 64) throw new Error("Too many pending previews. Approve a reviewed preview or wait for expiry.");
+    // Once previews overlap, never let a bare approval silently fall back to a different one.
+    for (const item of current) item.needsId = true;
+    const expires = now.getTime() + previewLifetime;
+    pending.set(record.id, {workspace, project, record:structuredClone(record), expires, needsId:current.length > 0});
+    return { ...preview, saved:false, expiresAt:new Date(expires).toISOString() };
+  }
+  if (record.origin === "proposal") throw new Error("A proposal is only a preview. Confirm its basis with --origin user or observation.");
+  manager.capture(DECISION_RUNTIME, {id:record.id, runtime:DECISION_RUNTIME, workspaceId:workspace,
+    occurredAt:record.date, goal:"", summary:"", evidence:record});
+  for (const item of current) {
+    const draft = item.record.origin === "proposal" ? {...item.record, origin:record.origin} : item.record;
+    if (sameContent(draft, record)) pending.delete(item.record.id);
+  }
+  return { ...preview, saved:true };
+}
+
+function buildDecision(all: Decision[], workspace: string, input: Record<string, unknown>, now: Date,
+  find: (id: unknown) => Decision): Decision {
   const parent = input.parent === undefined ? undefined : find(input.parent);
   const action = input.action ?? "record";
   if ((action === "record") === !!parent) throw new Error("Revisit an existing record by ID");
@@ -160,16 +236,8 @@ export function decisionControl(config: HotSyncConfig, workspace: string, input:
   if (kind === "preference" && fields.origin !== "user") throw new Error("Only explicit user preferences are durable");
   const method = text(input.verifiedBy ?? "explicit record","verified-by",80);
   const basis = makeBasis(workspace,kind,fields.evidence,method,/^[0-9a-f]{40,64}$/.test(fields.revision) ? fields.revision : undefined);
-  const record: Decision = {basis,version:1, id:randomUUID().replace(/-/g,"").slice(0,24), date:now.toISOString(),
+  return {basis,version:1, id:randomUUID().replace(/-/g,"").slice(0,24), date:now.toISOString(),
     parents:parents.map(d => d.id), ...fields};
-  const manager = getHotSyncManager(config);
-  const preview = { ...record, workspace, signedBy, profile:config.profileName,
-    storage:isLocalOnlyRuntimeProfile({apiBase:config.origin}) ? "local" : "signed hot sync" };
-  if (input.approve !== true) return { ...preview, saved:false };
-  if (fields.origin === "proposal") throw new Error("A proposal is only a preview. Confirm its basis with --origin user or observation.");
-  manager.capture(DECISION_RUNTIME, {id:record.id, runtime:DECISION_RUNTIME, workspaceId:workspace,
-    occurredAt:record.date, goal:"", summary:"", evidence:record});
-  return { ...preview, saved:true };
 }
 
 const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];

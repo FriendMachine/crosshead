@@ -1,7 +1,7 @@
 import path from "path";
 import { OnlyBotsLocalRuntimeDaemon, formatHandoffExportResult, formatHandoffImportResult, formatHandoffInspection, formatHandoffOutcomeResult, formatHandoffVerification, parseArgs, parseJsonFlag } from "../local-runtime";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "fs";
-import { randomUUID } from "crypto";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync } from "fs";
+import { writeExportFile } from "./export-file";
 import { parseAllowedSigners } from "../handoff-import";
 import { HANDOFF_CAPSULE_DEFAULT_MAX_BYTES } from "../handoff-capsules";
 import { workspaceProjectRoot } from "../workspace-identity";
@@ -39,17 +39,7 @@ const writeCapsuleFile = (outputFile: string, capsule: unknown, force: boolean):
 	if (Buffer.byteLength(rendered) > HANDOFF_CAPSULE_FILE_MAX_BYTES) {
 		throw new Error(`Handoff capsule file exceeds ${HANDOFF_CAPSULE_FILE_MAX_BYTES} bytes`);
 	}
-	const temporary = path.join(path.dirname(outputFile), `.${path.basename(outputFile)}.${randomUUID()}.tmp`);
-	try {
-		writeFileSync(temporary, rendered, { mode: 0o600, flag: "wx" });
-		chmodSync(temporary, 0o600);
-		if (force) renameSync(temporary, outputFile);
-		else linkSync(temporary, outputFile);
-	} finally {
-		try { unlinkSync(temporary); } catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
-	}
+	writeExportFile(outputFile, rendered, force);
 };
 
 export const scopedWorkspaceId = (root: string, requested: string | undefined): string => {

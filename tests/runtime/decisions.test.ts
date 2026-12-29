@@ -92,15 +92,80 @@ describe("signed project reasoning",()=>{
 	goal:"",summary:"",evidence:{...read().find(d=>d.id===tip.id),id}});
     }
     expect(decisionPointers(read(),"codex","sync latency")[0]).toContain("Disputed");
-    const resolved=save({action:"supersede",parent:tip.id,resolve:ids.slice(1),choice:"Combined"});
+    const preview=save({action:"supersede",parent:tip.id,resolve:ids.slice(1),choice:"Combined",approve:false});
+    const resolved=decisionControl(config,workspace,{action:"approve",id:preview.id});
+    expect(resolved.parents).toEqual(ids);
     expect(read().find(d=>d.id===resolved.id)?.parents).toHaveLength(count);
     expect(decisionPointers(read(),"codex","sync latency")[0]).toContain("Combined");
   });
   it("rejects inferred intent, secret paths and ambiguous changes without writing",()=>{
     const {save,read} = fixture();
-    for(const fields of [{scope:[]},{because:""},{origin:"proposal"},{choice:"first\nsecond"},{evidence:[".env"]},
+    for(const fields of [{scope:[]},{because:""},{origin:"proposal"},{choice:"first\nsecond"},{because:"x\n\n# Heading\n@team"},{evidence:[".env"]},
       {evidence:["../other"]},{because:"nsec1"+"x".repeat(50)},{action:"exception"}])
       expect(()=>save(fields)).toThrow();
     expect(read()).toEqual([]);
+  });
+});
+
+describe("pending decision previews", () => {
+  it("requires an explicit basis for proposals, isolates profiles and checkouts and expires previews", async () => {
+    const {config, workspace, save, read} = fixture();
+    const draft = save({origin:undefined, approve:false});
+    const approve = {action:"approve", id:draft.id};
+    expect(() => decisionControl(config,workspace,approve)).toThrow(/proposal/);
+    const confirm = {...approve, origin:"user"};
+    expect(() => decisionControl(config,workspace+"-other",confirm)).toThrow(/No matching/);
+    expect(() => decisionControl({...config,profileName:"other"},workspace,confirm)).toThrow(/No matching/);
+    expect(read()).toEqual([]);
+    expect(decisionControl(config,workspace,confirm)).toMatchObject({saved:true, id:draft.id, origin:"user"});
+    const expired = save({approve:false});
+    expect(() => decisionControl(config,workspace,{action:"approve"},new Date(String(expired.expiresAt)))).toThrow(/No matching/);
+    save({approve:false});
+    await stopHotSyncManagers(config.stateDir);
+    expect(() => decisionControl(config,workspace,{action:"approve"})).toThrow(/No matching/);
+    expect(read()).toHaveLength(1);
+  });
+
+  it("preserves host exceptions and reaffirmation evidence", () => {
+    const {config, workspace, save, read} = fixture();
+    const parent = save().id;
+    const exception = save({parent, action:"exception", host:"codex", choice:"Use events", approve:false});
+    expect(decisionControl(config,workspace,{action:"approve"})).toMatchObject({id:exception.id,host:"codex",saved:true});
+    const next = save({parent, action:"reaffirm", evidence:["ref:ticket"], approve:false});
+    expect(decisionControl(config,workspace,{action:"approve"})).toMatchObject({id:next.id,choice:"Keep polling",evidence:["ref:ticket"]});
+    expect(read()).toHaveLength(3);
+  });
+
+  it("rejects ambiguous approvals, replay and stale revisits", () => {
+    const {config, workspace, save, read} = fixture();
+    const parent = save().id;
+    const draft = (choice:string) => save({action:"supersede", parent, choice, approve:false});
+    const left = draft("Left"), right = draft("Right");
+    const approve = (id?:unknown) => decisionControl(config,workspace,{action:"approve", id});
+    expect(() => approve()).toThrow(/Multiple/);
+    expect(approve(right.id)).toMatchObject({choice:"Right", saved:true});
+    expect(() => approve(right.id)).toThrow(/No matching/);
+    expect(() => approve()).toThrow(/Multiple/);
+    expect(() => approve(left.id)).toThrow(/current revision/);
+    save({approve:false,choice:"Fresh"});
+    expect(approve()).toMatchObject({choice:"Fresh", saved:true});
+    expect(read()).toHaveLength(3);
+  });
+
+  it("refuses changed evidence or relinked projects and consumes an equivalent direct approval", () => {
+    const {config, workspace, save, read} = fixture();
+    const file = path.join(config.stateDir,"vendor.ts");
+    writeFileSync(file,"before");
+    save({approve:false, evidence:["vendor.ts"]});
+    const approve = () => decisionControl(config,workspace,{action:"approve"});
+    writeFileSync(file,"after");
+    expect(() => approve()).toThrow(/changed/);
+    save({approve:false, evidence:["vendor.ts"]});
+    getHotSyncManager(config).link(config.stateDir,"another");
+    expect(() => approve()).toThrow(/No matching/);
+    expect(read()).toEqual([]);
+    const draft = save({approve:false,origin:undefined});
+    save();
+    expect(() => decisionControl(config,workspace,{action:"approve", id:draft.id})).toThrow(/No matching/);
   });
 });

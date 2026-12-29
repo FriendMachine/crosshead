@@ -115,7 +115,7 @@ export class HotSyncManager {
 	private persist(): void { writeHotSyncState(this.metadataFile, this.metadata); }
 	private digest(value: string): string { return createHmac("sha256", this.config.nsec).update(`crosshead-workspace-v1\n${value}`).digest("hex"); }
 	/** The project's portable id, without registering it. */
-	private identify(raw: string): string {
+	identify(raw: string): string {
 		if (this.metadata.workspaces[raw])
 			return this.metadata.workspaces[raw]!;
 		let remote: string | null = null;
