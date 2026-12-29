@@ -29,7 +29,7 @@ export const memoryFromCli = async (argv: string[]): Promise<string> => {
 		if (positionals.length !== 2 || (flags.profile !== undefined && !profileName) ||
 			(quarantineId !== undefined && (flags["confirm-key-backup"] !== true || typeof quarantineId !== "string" || !/^[a-f0-9]{64}$/.test(quarantineId))) ||
 			(flags["confirm-key-backup"] !== undefined && flags["confirm-key-backup"] !== true))
-			throw new Error("Usage: crosshead memory sync encrypt [--profile <name>] [--confirm-key-backup]");
+			throw new Error("Usage: crosshead memory sync encrypt [--profile <name>] [--confirm-key-backup [--quarantine-unverified <ID>]]");
 		const client = new LocalRuntimeClient({home:typeof flags.home === "string" ? flags.home : undefined,timeoutMs:180000});
 		return JSON.stringify(await client.hotSyncControl({profileName,action:"encrypt",confirmed:flags["confirm-key-backup"] === true, ...(quarantineId ? {quarantineId} : {})}),null,2);
 	}
