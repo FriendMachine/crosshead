@@ -300,6 +300,10 @@ export function openMailPage(secret: Uint8Array, page: MailPage): MailPage {
       return { removed: true, eventId: row.eventId, cursor: row.cursor };
     }
     const { sealedMail, sealedStatus, ...item } = row;
+    // Pre-0052 servers omit both the protection label and the ciphertext.
+    // Retry the entire page instead of permanently consuming the blank record.
+    if (!sealedMail && item.protection === undefined && /^ctx_[0-9a-f]{64}$/.test(item.contextId ?? ""))
+      throw new Error("Incomplete mail feed from an older server. Retry after the rollout.");
     if (
       !sealedMail &&
       !sealedStatus &&

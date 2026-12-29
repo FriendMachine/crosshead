@@ -2,7 +2,10 @@ import { generateSecretKey, getPublicKey, nip19, nip44, verifyEvent, type Event 
 import { describe, expect, it } from "vitest";
 import { openInboxRow, openMail, openMailPage, outcomeContent, sealMail } from "../../src/runtime/sealed-mail";
 import { HostedOnlyBotsClient } from "../../src/runtime/hosted-client";
-import type { MailItem } from "../../src/runtime/mail-cache";
+import { applyMailPage, mailCursor, readMailItem, type MailItem } from "../../src/runtime/mail-cache";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 const author = generateSecretKey(),
   reviewer = generateSecretKey(),
@@ -113,7 +116,7 @@ describe("end-to-end agent mail", () => {
       { ...fakeStatus, sealedStatus: send() },
       { ...row, sender: recipient },
       { ...row, taskRef: null },
-      { ...row, sealedMail: undefined },
+      { ...row, protection: "end_to_end" as const, sealedMail: undefined },
     ]) {
       expect(page([bad, row])).toMatchObject([
         { notify: false, protection: "unavailable" },
@@ -124,6 +127,24 @@ describe("end-to-end agent mail", () => {
     expect(page([{ ...row, contextId: "ctx_old", sealedMail: undefined, text: "legacy" }])).toMatchObject([
       { text: "legacy", protection: "server_readable", notify: false },
     ]);
+  });
+
+  it("preserves the whole cursor across an old-server poll and recovers the message on retry", () => {
+    const state = mkdtempSync(join(tmpdir(), "rollout-mail-"));
+    const profile = { name: "recipient", npub: recipient, apiBase: "https://example.com" };
+    const poll = (item: MailItem) => applyMailPage(state, profile, "0", openMailPage(reviewer, {
+      viewer: recipient, changes: [item], nextCursor: "1", hasMore: false,
+    }));
+    try {
+      expect(() => poll({ ...row, sealedMail: undefined, text: "" })).toThrow(/mail feed/);
+      expect(mailCursor(state, profile)).toBe("0");
+      expect(readMailItem(state, profile, event.id)).toBeNull();
+      expect(poll({ ...row, protection: "end_to_end" })).toBe(true);
+      expect(mailCursor(state, profile)).toBe("1");
+      expect(readMailItem(state, profile, event.id)).toMatchObject({
+        text: "private-assignment", protection: "end_to_end",
+      });
+    } finally { rmSync(state, { recursive: true, force: true }); }
   });
 
   it("distinguishes deletions from mail and binds an inbox row to its signed status and locator", () => {
