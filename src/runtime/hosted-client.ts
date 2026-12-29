@@ -1120,6 +1120,8 @@ export class HostedOnlyBotsClient {
     if (typeof eventId !== "string" && typeof inboxId !== "string") throw new Error("Missing parent message ID");
     if (eventId !== undefined && (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId)))
       throw new Error("Invalid encrypted message event ID");
+    if (inboxId !== undefined && (typeof inboxId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(inboxId)))
+      throw new Error("Invalid encrypted inbox ID");
     const query = typeof eventId === "string" ? "event_id=" + eventId : "inbox_id=" + encodeURIComponent(String(inboxId));
     const {data} = await this.request<{sealedMail:unknown}>("/messages/mail/parent?" + query, {auth:true});
     if (!data.sealedMail) throw new Error("Legacy server-readable mail is read-only. Start a new conversation with a verified npub.");
@@ -1337,6 +1339,9 @@ export class HostedOnlyBotsClient {
       method:"POST", auth:true, body:{inbox_id:body.inboxId ?? body.inbox_id, message_event_id:body.messageEventId ?? body.message_event_id},
     });
     const item = openInboxRow(this.privateKey, data.item as Record<string, unknown>);
+    const eventId = body.messageEventId ?? body.message_event_id, inboxId = body.inboxId ?? body.inbox_id;
+    if ((eventId !== undefined && item.messageEventId !== eventId) || (inboxId !== undefined && item.id !== inboxId))
+      throw new Error("Replayed mail does not match the requested message");
     return {...data, item, message:{plaintext:item.plaintext, messageType:item.messageType,
       inboxEvent:item.inboxEvent, collaborationContext:item.collaborationContext, protection:item.protection}};
   }

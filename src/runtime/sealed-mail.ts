@@ -240,7 +240,7 @@ function mailText(message: OpenMail) {
 }
 
 function verifyStatus(secret: Uint8Array, mail: OpenMail, status: unknown, proof: unknown) {
-  if (status === "unread" && proof == null) return;
+  if (status === "unread" && proof == null) return null;
   if (mail.action !== "assign" || !proof) throw new Error("Missing signed status");
   const response = openMail(secret, proof);
   const expected = response.action === "ack" ? "acknowledged" : response.action;
@@ -254,11 +254,17 @@ function verifyStatus(secret: Uint8Array, mail: OpenMail, status: unknown, proof
     response.recipient !== mail.sender
   )
     throw new Error("Invalid signed assignment status");
+  return response.event.id;
 }
 
 export function openMailPage(secret: Uint8Array, page: MailPage): MailPage {
   const changes = page.changes.map((row): MailPage["changes"][number] => {
-    if ("removed" in row) return row;
+    // Only an actual tombstone may skip verification. Reject ambiguous rows before
+    // advancing the cursor, so they cannot be interpreted as verified mail by the cache.
+    if ("removed" in row) {
+      if (row.removed !== true) throw new Error("Invalid mail feed deletion marker");
+      return { removed: true, eventId: row.eventId, cursor: row.cursor };
+    }
     const { sealedMail, sealedStatus, ...item } = row;
     if (
       !sealedMail &&
@@ -266,7 +272,11 @@ export function openMailPage(secret: Uint8Array, page: MailPage): MailPage {
       item.protection !== "end_to_end" &&
       !/^ctx_[0-9a-f]{64}$/.test(item.contextId ?? "")
     )
-      return { ...item, notify: item.kind.startsWith("team_") && !!item.notify, protection: "server_readable" };
+      return {
+        ...item,
+        notify: typeof item.kind === "string" && item.kind.startsWith("team_") && item.notify === true,
+        protection: "server_readable",
+      };
     try {
       const mail = openMail(secret, sealedMail, item.eventId);
       verifyStatus(secret, mail, item.status, sealedStatus);
@@ -279,7 +289,19 @@ export function openMailPage(secret: Uint8Array, page: MailPage): MailPage {
       )
         throw new Error();
       return {
-        ...item,
+        cursor: item.cursor,
+        eventId: mail.event.id,
+        sender: mail.sender,
+        recipient: mail.recipient,
+        contextId: mail.contextId,
+        parentEventId: mail.parentEventId,
+        taskRef: mail.taskRef,
+        status: item.status,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        notify: item.notify,
+        acknowledgedAt: item.acknowledgedAt,
+        resolvedAt: item.resolvedAt,
         ...mailText(mail),
         owner: mail.action === "assign" ? mail.sender : null,
         assignee: mail.action === "assign" ? mail.recipient : null,
@@ -319,8 +341,11 @@ export function openInboxRow(secret: Uint8Array, item: Record<string, unknown>):
   )
     return { ...item, protection: "server_readable" };
   const mail = openMail(secret, item.sealedMail, String(item.messageEventId));
-  verifyStatus(secret, mail, item.status, item.sealedStatus);
+  const proofId = verifyStatus(secret, mail, item.status, item.sealedStatus);
   if (
+    typeof item.id !== "string" ||
+    item.id.replaceAll("-", "") !== mail.event.id.slice(0, 32) ||
+    (item.returnPathLastEventId ?? null) !== proofId ||
     mail.recipient !== nip19.npubEncode(getPublicKey(secret)) ||
     mail.sender !== item.senderNpub ||
     mail.recipient !== item.recipientNpub ||

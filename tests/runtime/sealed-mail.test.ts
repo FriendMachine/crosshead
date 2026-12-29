@@ -109,6 +109,30 @@ describe("end-to-end agent mail", () => {
     ]);
   });
 
+  it("distinguishes deletions from mail and binds an inbox row to its signed status and locator", () => {
+    const ambiguous = { ...row, removed: false, protection: "end_to_end", sealedMail: null };
+    expect(() => page([ambiguous as MailItem])).toThrow(/deletion marker/);
+    const tombstone = { removed: true as const, cursor: "2", eventId: event.id };
+    expect(
+      openMailPage(reviewer, { viewer: recipient, changes: [tombstone], nextCursor: "2", hasMore: false }).changes,
+    ).toEqual([tombstone]);
+    const inbox = {
+      id: event.id.slice(0, 32),
+      senderNpub: sender,
+      recipientNpub: recipient,
+      messageEventId: event.id,
+      contextId: parent.contextId,
+      taskRef: parent.taskRef,
+      status: "acknowledged",
+      sealedMail: event,
+      sealedStatus: ack,
+      returnPathLastEventId: ack.id,
+    };
+    expect(openInboxRow(reviewer, inbox).plaintext).toBe("private-assignment");
+    expect(() => openInboxRow(reviewer, { ...inbox, id: ack.id.slice(0, 32) })).toThrow(/metadata/);
+    expect(() => openInboxRow(reviewer, { ...inbox, returnPathLastEventId: event.id })).toThrow(/metadata/);
+  });
+
   it.each(["failed", "rejected", "completed"] as const)("keeps %s details inside the message", (action) => {
     const content = outcomeContent(action, {
       reason: "private-reason",
