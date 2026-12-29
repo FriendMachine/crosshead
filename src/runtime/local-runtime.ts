@@ -2434,6 +2434,8 @@ const resolveClaudeHookScriptPath = (): string => path.resolve(__dirname, "claud
 
 const CONSOLE_CHALLENGE_PATTERN = /^(onlybots_link_[A-Za-z0-9_-]{20,128}|onlybots_org_attach_v1:[A-Za-z0-9_.:-]{20,400})$/;
 
+class MissingProfileSecretError extends Error {}
+
 export class OnlyBotsLocalRuntimeDaemon {
 	private server: HttpServer | null = null;
 	private ownership: RuntimeDaemonOwnership | null = null;
@@ -4210,7 +4212,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		try { caughtUp = await this.syncMail(name); }
 		catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
-			if (error instanceof Error && error.message.includes("Restore the original profile secret")) keyError = error.message;
+			if (error instanceof MissingProfileSecretError) keyError = error.message;
 		}
 		this.assertMailProfileCurrent(profile);
 		const item = readMailItem(this.paths.state, profile, eventId, true);
@@ -4229,7 +4231,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		try { caughtUp = await this.syncMail(name); } catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
 			online = false;
-			syncError = error instanceof Error && error.message.includes("Restore the original profile secret") ? error.message :
+			syncError = error instanceof MissingProfileSecretError ? error.message :
 				error instanceof Error && /mail feed/.test(error.message) ? "Invalid hosted mail feed. Cursor preserved." : "Mail refresh unavailable";
 		}
 		this.assertMailProfileCurrent(profile);
@@ -4395,7 +4397,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		}
 		const secret = loadSecret(this.paths, profileName);
 		if (!secret) {
-			throw new Error(`Missing secure-store secret for profile ${profileName}. Restore the original profile secret from a trusted backup. The server cannot recover it.`);
+			throw new MissingProfileSecretError(`Missing secure-store secret for profile ${profileName}. Restore the original profile secret from a trusted backup. The server cannot recover it.`);
 		}
 		const client = new HostedOnlyBotsClient({
 			apiBase: profile.apiBase,

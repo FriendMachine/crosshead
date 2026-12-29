@@ -221,8 +221,19 @@ export function openMail(secret: Uint8Array, raw: unknown, expectedId?: string):
     if (action === "completed") data.content.resultSummary = data.content.text;
     if (action === "failed" || action === "rejected") data.content.reason = data.content.text;
     if (action === "ack" && data.content.text !== "Acknowledged") data.content.note = data.content.text;
-    references(data.content.artifactRefs);
-    references(data.content.deliveredArtifactRefs);
+    // Never pass arbitrary peer-provided fields through as structured details.
+    const content: Content = { text: data.content.text };
+    for (const field of ["note", "resultSummary", "reason", "failureCode", "priority", "actorRuntimeHost"] as const) {
+      if (data.content[field] === undefined) continue;
+      if (typeof data.content[field] !== "string") throw new Error();
+      content[field] = data.content[field];
+    }
+    if (data.content.retryable !== undefined) {
+      if (typeof data.content.retryable !== "boolean") throw new Error();
+      content.retryable = data.content.retryable;
+    }
+    for (const field of ["artifactRefs", "deliveredArtifactRefs", "handoffRefs", "outcomeRefs"] as const)
+      if (data.content[field] !== undefined) content[field] = references(data.content[field]);
     return {
       sender: nip19.npubEncode(event.pubkey),
       recipient: nip19.npubEncode(recipient),
@@ -230,7 +241,7 @@ export function openMail(secret: Uint8Array, raw: unknown, expectedId?: string):
       contextId: context,
       taskRef: task || null,
       parentEventId: parent || null,
-      content: data.content,
+      content,
       event,
     };
   } catch {
