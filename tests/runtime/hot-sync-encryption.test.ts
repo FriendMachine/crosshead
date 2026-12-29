@@ -92,6 +92,10 @@ describe("encrypted hot-sync transport", () => {
       });
       expect(client.requireEncryptedHotSync).not.toHaveBeenCalled();
       expect(encryptedHotSyncRequired(stateDir, profile)).toBe(false);
+      await expect(manager.enableEncryption(true)).rejects.toThrow(/No privacy setting changed/);
+      expect(encryptedHotSyncRequired(stateDir, profile)).toBe(false);
+      expect(client.requireEncryptedHotSync).not.toHaveBeenCalled();
+      client.hotSyncCapabilities.mockResolvedValueOnce({enabled: true, version: 2, encryption: "available"});
       await expect(manager.enableEncryption(true)).rejects.toThrow(/Local work is preserved/);
       expect(encryptedHotSyncRequired(stateDir, profile)).toBe(true);
       expect(encryptedHotSyncRequired(stateDir, { ...profile, apiBase: "https://different.example.com" })).toBe(

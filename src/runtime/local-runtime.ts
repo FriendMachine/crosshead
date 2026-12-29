@@ -3754,7 +3754,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		if (body.action === "link" && typeof body.root === "string" && typeof body.name === "string") return manager.link(body.root, body.name);
 		if (body.action === "reset" && typeof body.scope === "string") return manager.reset(body.scope);
 		if (body.action === "inspect") return manager.read(typeof body.scope === "string" ? body.scope : "all", true);
-		if (body.action === "encrypt") return manager.enableEncryption(body.confirmed === true);
+		if (body.action === "encrypt") return manager.enableEncryption(body.confirmed === true, typeof body.quarantineId === "string" ? body.quarantineId : undefined);
 		if (body.action === "status") return manager.status();
 		throw new Error("Invalid hot-sync control action");
 	}

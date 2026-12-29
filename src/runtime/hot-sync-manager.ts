@@ -273,7 +273,7 @@ export class HotSyncManager {
 		return encryptedHotSyncRequired(this.config.stateDir, {apiBase:this.config.origin,npub:this.config.npub});
 	}
 
-	async enableEncryption(confirmed: boolean) {
+	async enableEncryption(confirmed: boolean, quarantineId?: string) {
 		const effects = {
 			identity:this.config.npub,
 			scope:"All synced profiles using this key on this service. This change is one-way.",
@@ -286,14 +286,35 @@ export class HotSyncManager {
 		if (isLocalOnlyRuntimeProfile({apiBase:this.config.origin})) throw new Error("Local-only profiles do not sync");
 		if (this.changingEncryption) throw new Error("Encryption setup is already running");
 		this.changingEncryption = true;
+		const invalid: string[] = [];
+		const quarantined: string[] = [];
+		let supported = this.encrypted();
 		try {
-			pinEncryptedHotSync(this.config.stateDir, this.config.origin, this.config.npub);
+			// A legacy service cannot accept this choice. Pin only once support is
+			// confirmed, still before activation so a lost response cannot downgrade.
 			await this.inflight;
+			const caps = await this.client.hotSyncCapabilities();
+			if (caps.enabled !== true || (caps.encryption !== "available" && caps.encryption !== "required"))
+				throw new Error("encryption_unavailable");
+			supported = true;
+			pinEncryptedHotSync(this.config.stateDir, this.config.origin, this.config.npub);
 			this.remaining = null;
 			this.remaining = await this.client.requireEncryptedHotSync();
 			// Bounded batches can be resumed after a crash, conflict, timeout or lost receipt.
-			for (let batch=0; this.remaining && batch < HOT_SYNC_MAX_SCOPES/4 && !this.stopped; batch++) {
-				this.remaining = await this.client.migrateHotSyncBatch();
+			for (let batch=0; this.remaining > invalid.length && batch < Math.ceil(HOT_SYNC_MAX_SCOPES/4) && !this.stopped; batch++) {
+				this.remaining = await this.client.migrateHotSyncBatch(invalid.length, row => {
+					const id = createHash("sha256").update(JSON.stringify([this.config.npub, row])).digest("hex");
+					if (id !== quarantineId) {
+						invalid.push("namespace " + row.namespace + " scope " + row.scope + " ID " + id);
+						return false;
+					}
+					// Never import unsigned content. Keep an owner-only local copy before
+					// replacing the exact bad revision with a signed encrypted empty row.
+					const file = path.join(path.dirname(this.metadataFile), "quarantine-" + id + ".json");
+					writeHotSyncState(file, row);
+					quarantined.push(file);
+					return true;
+				});
 			}
 			if (this.remaining) throw new Error("Migration incomplete");
 			const verified = await this.client.hotSyncCapabilities();
@@ -301,12 +322,17 @@ export class HotSyncManager {
 				verified.encryption !== "required" || verified.remaining !== 0) throw new Error("Migration not confirmed");
 			this.metadata.error = null;
 			this.persist();
-			return {...effects,confirmed:true, encryption:"end_to_end", remaining:0};
+			return {...effects,confirmed:true, encryption:"end_to_end", remaining:0, quarantined};
 		} catch {
+			if (!supported) throw new Error("Server did not confirm encrypted sync support. No privacy setting changed. Upgrade the service and retry.");
 			if (this.remaining === 0) this.remaining = null;
 			this.metadata.error = "encryption_setup_incomplete";
 			this.persist();
-			throw new Error("Encrypted sync setup incomplete. Local work is preserved. Check the server version and original profile key, then rerun memory sync encrypt --confirm-key-backup.");
+			const progress = this.remaining === null ? "" : " Remaining records at last check: " + this.remaining + ".";
+			const repair = invalid.length ? " Unverified record " + invalid[0] +
+				". Check the original profile key and backups. To keep this untrusted record locally and replace only its remote copy with an encrypted empty record, add --quarantine-unverified <ID>." : "";
+			throw new Error("Encrypted sync setup incomplete. Local work is preserved." + progress + repair +
+				" Check the server version and original profile key, then rerun memory sync encrypt --confirm-key-backup.");
 		} finally {
 			this.nextCapabilities = this.nextDiscovery = this.nextSync = 0;
 			this.changingEncryption = false;

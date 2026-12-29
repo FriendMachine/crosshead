@@ -4,7 +4,8 @@ import type { MailPage } from "./mail-cache";
 import { archivePackId } from "./archive-recall";
 import type { UsageSnapshot } from "../protocol/token-usage";
 import type { HotSyncSnapshot, HotSyncEnvelope } from "../protocol/hot-sync";
-import { hotSyncEtag, HOT_SYNC_PROTOCOL_VERSION } from "../protocol/hot-sync";
+import { verifyHotSync } from "./hot-sync-signing";
+import { hotSyncCounter, hotSyncName, hotSyncEtag, HOT_SYNC_PROTOCOL_VERSION } from "../protocol/hot-sync";
 import { RECALL_TIMEOUT_MS } from "./continuity-recall";
 import { createHash, randomUUID } from "crypto";
 import { schnorr } from "@noble/curves/secp256k1";
@@ -1462,17 +1463,28 @@ export class HostedOnlyBotsClient {
 
   // Only this explicit migration path ever accepts the earlier readable signed format
   // on an encrypted profile. Each write rechecks the source revision under the server lock.
-  async migrateHotSyncBatch() {
+  async migrateHotSyncBatch(skip: number, quarantine: (row: HotSyncSnapshot) => boolean) {
     if (!this.encryptedHotSync()) throw new Error("Enable encrypted hot sync before migrating");
     await this.ensureSession();
-    const {data} = await this.request<{remaining:number; rows:HotSyncSnapshot[]}>("/memory/hot-sync/encryption", {auth:true,timeoutMs:10000});
-    if (!Number.isSafeInteger(data.remaining) || data.remaining < 0 || !Array.isArray(data.rows) ||
-        data.rows.length !== Math.min(4,data.remaining)) throw new Error("Invalid migration response");
+    const {data} = await this.request<{remaining:number; rows:HotSyncSnapshot[]}>(
+      "/memory/hot-sync/encryption?skip=" + skip, {auth:true, timeoutMs:10000});
+    if (!Number.isSafeInteger(data.remaining) || data.remaining < skip || !Array.isArray(data.rows) ||
+        data.rows.length !== Math.min(4,data.remaining - skip)) throw new Error("Invalid migration response");
+    let remaining = data.remaining;
     for (const row of data.rows) {
-      if (!Number.isSafeInteger(row.revision) || row.revision < 1) throw new Error("Invalid migration revision");
-      await this.writeEncryptedHotSync(row,row.content,"migrate");
+      if (!hotSyncName(row.namespace) || !hotSyncName(row.scope) || !hotSyncCounter(row.epoch) ||
+          !hotSyncCounter(row.revision) || !row.revision || row.content === undefined)
+        throw new Error("Invalid migration boundary");
+      let content = row.content;
+      if (content !== null && !verifyHotSync(content, this.config.npub, row.namespace, row.scope, row.epoch)) {
+        // Leave this row intact until the operator confirms its exact recovery ID.
+        if (!quarantine(row)) continue;
+        content = null;
+      }
+      await this.writeEncryptedHotSync(row,content,"migrate");
+      remaining--;
     }
-    return data.remaining - data.rows.length;
+    return remaining;
   }
 
   async suggestProjectNames(names: Array<{workspace_id:string;name:string}>): Promise<void> {
@@ -1489,6 +1501,8 @@ export class HostedOnlyBotsClient {
       `/memory/hot-sync?namespace=${encodeURIComponent(namespace)}&scope=${encodeURIComponent(scope)}`,
       {auth:true,timeoutMs:5000,expectedStatuses:[200,304],headers});
     if(response.status===304){if(!known)throw new Error("Unexpected unchanged hot-sync response");return known;}
+    if (response.data.namespace !== namespace || response.data.scope !== scope)
+      throw new Error("Unexpected hot-sync scope");
     if(this.encryptedHotSync()) return decryptMemory(this.privateKey,this.config.npub,response.data as EncryptedSnapshot);
     return response.data as HotSyncSnapshot;
   }
