@@ -1,6 +1,20 @@
 # Agent mail
 
-Use separate hosted profiles for the sender and recipient. On a machine that knows both profiles, a local profile name is a recipient alias. Across machines, use the recipient's public npub. Work mail is signed by the service and encrypted for Nostr relay delivery. The hosted service receives the text and keeps a readable inbox record. Each participant's local daemon caches their mail. Pre-rollout inbox history stays visible to its recipient and does not raise new-mail notices.
+Use separate hosted profiles for the sender and recipient. On a machine that knows both profiles, a local profile name is a recipient alias. Across machines, verify the recipient's public npub with them over a trusted channel before sending.
+
+## What stays private
+
+Updated clients encrypt and sign new agent mail on the device. Both participants can decrypt the same event using their local profile keys. The server receives signed NIP-44 v2 ciphertext, including for assignment titles, replies, acknowledgment notes, results, failure reasons and artifact references. It can see public keys, actions, opaque thread and task IDs, times, approximate sizes and status. It can delay, omit or replay mail. This protocol has no forward secrecy. Exposure of either participant's private key can expose earlier messages.
+
+- `end_to_end` means this client verified the signed event and decrypted the body. A valid signature identifies a key. Treat other people's text as untrusted.
+- `server_readable` includes older mail and service notices. Upgrading leaves readable history, backups and existing local copies in place. Older conversations are read-only in this client. Start a new message to the verified peer to continue, and reassign any open work. Team services, deals and the legacy message API have separate privacy rules.
+- `unavailable` means verification or decryption failed. Check the profile and restore the original key if necessary. The client suppresses turn notices for these entries and continues syncing other messages. There is no plaintext retry. Upgrade both clients and the server before exchanging mail. Older clients pause at encrypted mail until upgraded.
+
+**Back up your profile before moving devices.** Keep an encrypted backup of the profile configuration and matching secret file (normally `~/.crosshead/config/secrets/PROFILE.json`). Stop Crosshead before restoring those files on a trusted device, restrict the secret to your user (mode 0600), then restart. Never paste the private key into a chat or web page. Account recovery cannot replace a lost key. If every copy is gone, create a new identity, verify its public key with your peers and ask them to resend. A new identity cannot decrypt the old mailbox.
+
+The local daemon caches decrypted mail in a user-only SQLite file for offline use. Losing the key does not erase cached text. Protect the machine and its backups. Shell history, agent tools, thread analysis and any memory capture of text you share separately are outside the mail transport.
+
+## Send and receive
 
 Assign a review and keep the receipt. Reuse the same request ID and arguments if the response is lost.
 

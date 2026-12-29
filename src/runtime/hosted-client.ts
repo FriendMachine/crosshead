@@ -1,3 +1,4 @@
+import { openInboxRow, openMail, openMailPage, outcomeContent, sealMail, type OpenMail } from "./sealed-mail";
 import type { MailPage } from "./mail-cache";
 import { archivePackId } from "./archive-recall";
 import type { UsageSnapshot } from "../protocol/token-usage";
@@ -128,11 +129,11 @@ const decodeAuthChallenge = (input: {
 };
 
 const decodeNsec = (nsec: string): Uint8Array => {
-  const decoded = nip19.decode(nsec);
-  if (decoded.type !== "nsec") {
-    throw new Error("nsec must be a valid NIP-19 secret key");
-  }
-  return decoded.data;
+  try {
+    const decoded = nip19.decode(nsec);
+    if (decoded.type === "nsec") return decoded.data;
+  } catch { /* Never echo key material in a decoder error. */ }
+  throw new Error("Invalid profile key. Restore the original profile secret from a trusted backup.");
 };
 
 const decodeNpub = (npub: string): Uint8Array => {
@@ -440,7 +441,7 @@ export class HostedOnlyBotsClient {
     this.apiBaseUrl = normalized.apiBaseUrl;
     this.privateKey = decodeNsec(config.nsec);
     if (!Buffer.from(schnorr.getPublicKey(this.privateKey)).equals(Buffer.from(decodeNpub(config.npub)))) {
-      throw new Error("nsec does not match npub");
+      throw new Error("nsec does not match npub. Restore the original profile secret from a trusted backup.");
     }
   }
 
@@ -969,7 +970,7 @@ export class HostedOnlyBotsClient {
     return response.data;
   }
 
-  async inspectInboxState(query: HostedInboxStateQuery = {}): Promise<Record<string, unknown>> {
+  async inspectInboxState(query: HostedInboxStateQuery = {}, decryptMail = false): Promise<Record<string, unknown>> {
     await this.ensureSession();
     const search = new URLSearchParams();
     if (Array.isArray(query.statuses) && query.statuses.length > 0) {
@@ -998,6 +999,13 @@ export class HostedOnlyBotsClient {
       method: "GET",
       auth: true,
     });
+    // The background HUD needs only metadata. Decrypt on explicit inspection.
+    if (decryptMail && Array.isArray(response.data.items)) {
+      response.data.items = response.data.items.map(item => {
+        try { return openInboxRow(this.privateKey, item); }
+        catch { return { id:item?.id, protection:"unavailable", plaintext:"Cannot verify or decrypt this message" }; }
+      });
+    }
     return response.data;
   }
 
@@ -1101,16 +1109,43 @@ export class HostedOnlyBotsClient {
 
   async fetchMailChanges(after: string, signal?: AbortSignal): Promise<MailPage> {
     await this.ensureSession(signal);
-    const response = await this.request<MailPage>("/messages/mail/changes?after=" + encodeURIComponent(after), { auth: true, signal });
-    return response.data;
+    const response = await this.request<MailPage>("/messages/mail/changes?mail_version=1&after=" + encodeURIComponent(after), { auth: true, signal });
+    if (response.data.viewer !== this.config.npub) throw new Error("Invalid mail feed viewer");
+    return openMailPage(this.privateKey, response.data);
+  }
+
+  private async mailParent(body: Record<string, unknown>): Promise<OpenMail> {
+    const eventId = body.messageEventId ?? body.message_event_id;
+    const inboxId = body.inboxId ?? body.inbox_id;
+    if (typeof eventId !== "string" && typeof inboxId !== "string") throw new Error("Missing parent message ID");
+    if (eventId !== undefined && (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId)))
+      throw new Error("Invalid encrypted message event ID");
+    const query = typeof eventId === "string" ? "event_id=" + eventId : "inbox_id=" + encodeURIComponent(String(inboxId));
+    const {data} = await this.request<{sealedMail:unknown}>("/messages/mail/parent?" + query, {auth:true});
+    if (!data.sealedMail) throw new Error("Legacy server-readable mail is read-only. Start a new conversation with a verified npub.");
+    const parent = openMail(this.privateKey, data.sealedMail, eventId as string | undefined);
+    if (inboxId !== undefined && (typeof inboxId !== "string" ||
+        inboxId.replaceAll("-", "") !== parent.event.id.slice(0,32))) throw new Error("Wrong encrypted inbox item");
+    return parent;
   }
 
   async sendAgentMail(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/mail", {
-      method: "POST", auth: true, body: { ...body, signing_mode: "delegated_ephemeral" },
+    const parent = body.parent_event_id === undefined ? undefined : await this.mailParent({messageEventId:body.parent_event_id});
+    const action = body.mail_action;
+    if (action !== "note" && action !== "assign" && action !== "reply") throw new Error("Invalid mail action");
+    if (typeof body.request_id !== "string" || typeof body.plaintext !== "string") throw new Error("Missing request ID or text");
+    const sealed = sealMail(this.privateKey, { action, parent, recipient:body.recipient_npub as string | undefined,
+      requestId:body.request_id, content:{text:body.plaintext} });
+    const {data} = await this.request<Record<string, unknown>>("/messages/mail", {
+      method:"POST", auth:true, body:{sealed_mail:sealed},
     });
-    return response.data;
+    // A lost response can return the original randomized ciphertext on retry.
+    const receipt = openMail(this.privateKey, data.event);
+    if (receipt.sender !== this.config.npub || JSON.stringify(receipt.event.tags) !== JSON.stringify(sealed.tags) ||
+        receipt.content.text !== body.plaintext) throw new Error("Invalid signed mail receipt");
+    const {contextId, taskRef, parentEventId} = receipt;
+    return {...data, request_id:body.request_id, thread:{contextId, taskRef, parentEventId}};
   }
 
   /** Sends a chat or typed inbox message. The server signs the gift wrap with a delegated key. */
@@ -1296,33 +1331,48 @@ export class HostedOnlyBotsClient {
   }
 
   async replayInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (body.note !== undefined) throw new Error("Replay notes are no longer uploaded. Send an encrypted reply instead.");
     await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/replay", {
-      method: "POST",
-      body,
-      auth: true,
+    const {data} = await this.request<Record<string, unknown>>("/messages/inbox/replay", {
+      method:"POST", auth:true, body:{inbox_id:body.inboxId ?? body.inbox_id, message_event_id:body.messageEventId ?? body.message_event_id},
     });
-    return response.data;
+    const item = openInboxRow(this.privateKey, data.item as Record<string, unknown>);
+    return {...data, item, message:{plaintext:item.plaintext, messageType:item.messageType,
+      inboxEvent:item.inboxEvent, collaborationContext:item.collaborationContext, protection:item.protection}};
+  }
+
+  private async respondToMail(body: Record<string, unknown>, endpoint: "ack" | "resolve") {
+    await this.ensureSession();
+    const action = endpoint === "ack" ? "ack" : body.resolution ?? body.status ?? body.outcome;
+    if (action !== "ack" && action !== "completed" && action !== "failed" && action !== "rejected")
+      throw new Error("Invalid mail resolution");
+    const parent = await this.mailParent(body);
+    const sealed = sealMail(this.privateKey, {action, parent, content:outcomeContent(action, body),
+      requestId:endpoint + "_" + parent.event.id});
+    const {data} = await this.request<Record<string, unknown>>("/messages/inbox/" + endpoint, {
+      method:"POST", auth:true, body:{sealed_mail:sealed},
+    });
+    const item = openInboxRow(this.privateKey, data.item as Record<string, unknown>);
+    const receipt = openMail(this.privateKey, data.event);
+    if (item.messageEventId !== parent.event.id || item.protection !== "end_to_end" ||
+        item.status !== (action === "ack" ? "acknowledged" : action) || item.returnPathLastEventId !== receipt.event.id ||
+        receipt.sender !== this.config.npub ||
+        JSON.stringify(receipt.event.tags) !== JSON.stringify(sealed.tags)) throw new Error("Invalid encrypted response receipt");
+    return {...data, item, return_path:{attempted:true, delivered:true, event_id:receipt.event.id, error:null}};
   }
 
   async acknowledgeInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/ack", {
-      method: "POST",
-      body,
-      auth: true,
-    });
-    return response.data;
+    // The separate deal transport marks a notification read and never returns a peer message.
+    if (body.return_path === false) {
+      await this.ensureSession();
+      return (await this.request<Record<string, unknown>>("/messages/inbox/ack", {method:"POST", auth:true,
+        body:{inbox_id:body.inbox_id ?? body.inboxId, message_event_id:body.message_event_id ?? body.messageEventId, return_path:false}})).data;
+    }
+    return this.respondToMail(body, "ack");
   }
 
   async resolveInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    await this.ensureSession();
-    const response = await this.request<Record<string, unknown>>("/messages/inbox/resolve", {
-      method: "POST",
-      body,
-      auth: true,
-    });
-    return response.data;
+    return this.respondToMail(body, "resolve");
   }
 
   async reflectContextPack(body: HostedContextReflectRequest, idempotencyKey?: string): Promise<Record<string, unknown>> {

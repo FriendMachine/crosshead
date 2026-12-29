@@ -1,0 +1,340 @@
+import { createHmac } from "node:crypto";
+import { finalizeEvent, getPublicKey, nip19, nip44, verifyEvent, type Event } from "nostr-tools";
+import type { MailPage } from "./mail-cache";
+
+// A private Crosshead transport. These signed events never go on the public relay.
+const MAIL_KIND = 21014;
+const PROTOCOL = "crosshead-mail-v1";
+const keys = ["p", "protocol", "action", "context", "task", "parent", "request", "binding"];
+const id = /^[0-9a-f]{64}$/;
+const actions = ["note", "assign", "reply", "ack", "completed", "failed", "rejected"] as const;
+type Action = (typeof actions)[number];
+type Content = {
+  text: string;
+  note?: string;
+  artifactRefs?: string[];
+  deliveredArtifactRefs?: string[];
+  handoffRefs?: string[];
+  outcomeRefs?: string[];
+  resultSummary?: string;
+  reason?: string;
+  failureCode?: string;
+  retryable?: boolean;
+  priority?: string;
+  actorRuntimeHost?: string;
+};
+export type OpenMail = {
+  sender: string;
+  recipient: string;
+  action: Action;
+  event: Event;
+  content: Content;
+  contextId: string;
+  taskRef: string | null;
+  parentEventId: string | null;
+};
+
+function publicKey(npub: string) {
+  const key = nip19.decode(npub);
+  if (key.type !== "npub" || nip19.npubEncode(key.data) !== npub)
+    throw new Error("Expected a canonical recipient npub");
+  return key.data;
+}
+
+function payloadText(value: unknown) {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 8192)
+    throw new Error("Mail requires nonempty text up to 8192 UTF-8 bytes");
+  return value;
+}
+
+function references(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((v) => typeof v === "string"))
+    throw new Error("Invalid mail references");
+  return value;
+}
+
+export function outcomeContent(action: Action, body: Record<string, unknown>): Content {
+  const content: Content = { text: "" };
+  for (const field of [
+    "note",
+    "resultSummary",
+    "reason",
+    "failureCode",
+    "priority",
+    "actorRuntimeHost",
+  ] as const) {
+    const value = body[field] ?? body[field.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase())];
+    if (typeof value === "string") content[field] = value;
+  }
+  for (const field of ["artifactRefs", "deliveredArtifactRefs", "handoffRefs", "outcomeRefs"] as const)
+    content[field] = references(body[field] ?? body[field.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase())]);
+  if (typeof body.retryable === "boolean") content.retryable = body.retryable;
+  if (action === "ack") content.text = content.note || "Acknowledged";
+  else if (action === "completed") content.text = payloadText(content.resultSummary);
+  else {
+    if (action === "failed") {
+      payloadText(content.failureCode);
+      if (content.retryable === undefined) throw new Error("Failure requires --retryable true or false");
+    }
+    content.text = payloadText(content.reason);
+  }
+  return content;
+}
+
+export function sealMail(
+  secret: Uint8Array,
+  input: {
+    action: Action;
+    recipient?: string;
+    requestId: string;
+    content: Content;
+    parent?: OpenMail;
+  },
+): Event {
+  const { action, parent, content, requestId } = input;
+  if (!actions.includes(action) || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId))
+    throw new Error("Invalid mail action or request ID");
+  payloadText(content.text);
+  const pubkey = getPublicKey(secret);
+  const sender = nip19.npubEncode(pubkey);
+  const recipient = parent ? (parent.sender === sender ? parent.recipient : parent.sender) : input.recipient;
+  if (
+    !recipient ||
+    recipient === sender ||
+    (input.recipient !== undefined && input.recipient !== recipient) ||
+    (parent && parent.sender !== sender && parent.recipient !== sender)
+  )
+    throw new Error("Invalid mail recipient for this thread");
+  if (!parent && action !== "note" && action !== "assign")
+    throw new Error("A verified parent message is required");
+  if (
+    !["note", "assign", "reply"].includes(action) &&
+    (parent?.action !== "assign" || parent.recipient !== sender)
+  )
+    throw new Error("Only the assignee can respond to this assignment");
+  const peer = publicKey(recipient);
+  // Retry identifiers must survive restarts without making short text or human request IDs guessable.
+  // NIP-44 always generates a fresh nonce, even when the command is retried.
+  const token = (purpose: string, data: unknown) =>
+    createHmac("sha256", secret)
+      .update(JSON.stringify([PROTOCOL, purpose, data]))
+      .digest("hex");
+  const request = token("request", requestId);
+  const context = parent?.contextId ?? "ctx_" + request;
+  const task = action === "assign" ? "task:" + request : (parent?.taskRef ?? "");
+  const route = [peer, PROTOCOL, action, context, task, parent?.event.id ?? "", request];
+  route.push(token("binding", [route, content]));
+  const plaintext = JSON.stringify({ pubkey, route, content });
+  if (Buffer.byteLength(plaintext) > 16384) throw new Error("Mail and associated references exceed 16 KiB");
+  return finalizeEvent(
+    {
+      kind: MAIL_KIND,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: keys.map((key, i) => [key, route[i]]),
+      content: nip44.v2.encrypt(plaintext, nip44.getConversationKey(secret, peer)),
+    },
+    secret,
+  );
+}
+
+export function openMail(secret: Uint8Array, raw: unknown, expectedId?: string): OpenMail {
+  try {
+    const input = raw as Event;
+    // Only the serialized event fields participate. Never reuse nostr-tools' cached verification flag.
+    const event: Event = {
+      id: input.id,
+      sig: input.sig,
+      kind: input.kind,
+      pubkey: input.pubkey,
+      tags: input.tags,
+      content: input.content,
+      created_at: input.created_at,
+    };
+    if (
+      event.kind !== MAIL_KIND ||
+      typeof event.id !== "string" ||
+      !id.test(event.id) ||
+      typeof event.pubkey !== "string" ||
+      !id.test(event.pubkey) ||
+      typeof event.sig !== "string" ||
+      !/^[a-f0-9]{128}$/.test(event.sig) ||
+      !Number.isSafeInteger(event.created_at) ||
+      event.created_at < 0 ||
+      (expectedId !== undefined && event.id !== expectedId) ||
+      typeof event.content !== "string" ||
+      event.content.length > 22000 ||
+      !Array.isArray(event.tags) ||
+      event.tags.length !== keys.length ||
+      !keys.every(
+        (key, i) =>
+          Array.isArray(event.tags[i]) &&
+          event.tags[i].length === 2 &&
+          event.tags[i][0] === key &&
+          typeof event.tags[i][1] === "string",
+      ) ||
+      !verifyEvent(event)
+    )
+      throw new Error();
+    const route = event.tags.map((tag) => tag[1]);
+    const [recipient, protocol, action, context, task, parent, request, binding] = route;
+    const self = getPublicKey(secret);
+    if (
+      protocol !== PROTOCOL ||
+      !actions.includes(action as Action) ||
+      !id.test(recipient) ||
+      !id.test(request) ||
+      !id.test(binding) ||
+      !/^ctx_[0-9a-f]{64}$/.test(context) ||
+      (task && !/^task:[0-9a-f]{64}$/.test(task)) ||
+      (parent && !id.test(parent)) ||
+      (!parent && (context !== "ctx_" + request || !["note", "assign"].includes(action))) ||
+      (action === "assign" && task !== "task:" + request) ||
+      (!parent && action === "note" && task) ||
+      recipient === event.pubkey ||
+      (recipient !== self && event.pubkey !== self)
+    )
+      throw new Error();
+    const peer = self === recipient ? event.pubkey : recipient;
+    const data = JSON.parse(nip44.v2.decrypt(event.content, nip44.getConversationKey(secret, peer)));
+    if (data.pubkey !== event.pubkey || JSON.stringify(data.route) !== JSON.stringify(route)) throw new Error();
+    payloadText(data.content.text);
+    references(data.content.artifactRefs);
+    references(data.content.deliveredArtifactRefs);
+    return {
+      sender: nip19.npubEncode(event.pubkey),
+      recipient: nip19.npubEncode(recipient),
+      action: action as Action,
+      contextId: context,
+      taskRef: task || null,
+      parentEventId: parent || null,
+      content: data.content,
+      event,
+    };
+  } catch {
+    throw new Error("Cannot verify or decrypt agent mail. Check the original profile key and message ID.");
+  }
+}
+
+export function mailKind(action: Action) {
+  return {
+    note: "note",
+    reply: "note",
+    assign: "assignment",
+    ack: "ack",
+    completed: "completion",
+    failed: "failure",
+    rejected: "reject",
+  }[action];
+}
+
+function mailText(message: OpenMail) {
+  const { content } = message;
+  return {
+    text: content.text,
+    artifactRefs: [...new Set([...(content.artifactRefs ?? []), ...(content.deliveredArtifactRefs ?? [])])],
+    details: content,
+    kind: mailKind(message.action),
+    protection: "end_to_end" as const,
+  };
+}
+
+function verifyStatus(secret: Uint8Array, mail: OpenMail, status: unknown, proof: unknown) {
+  if (status === "unread" && proof == null) return;
+  if (mail.action !== "assign" || !proof) throw new Error("Missing signed status");
+  const response = openMail(secret, proof);
+  const expected = response.action === "ack" ? "acknowledged" : response.action;
+  if (
+    !["acknowledged", "completed", "failed", "rejected"].includes(expected) ||
+    expected !== status ||
+    response.parentEventId !== mail.event.id ||
+    response.contextId !== mail.contextId ||
+    response.taskRef !== mail.taskRef ||
+    response.sender !== mail.recipient ||
+    response.recipient !== mail.sender
+  )
+    throw new Error("Invalid signed assignment status");
+}
+
+export function openMailPage(secret: Uint8Array, page: MailPage): MailPage {
+  const changes = page.changes.map((row): MailPage["changes"][number] => {
+    if ("removed" in row) return row;
+    const { sealedMail, sealedStatus, ...item } = row;
+    if (
+      !sealedMail &&
+      !sealedStatus &&
+      item.protection !== "end_to_end" &&
+      !/^ctx_[0-9a-f]{64}$/.test(item.contextId ?? "")
+    )
+      return { ...item, notify: item.kind.startsWith("team_") && !!item.notify, protection: "server_readable" };
+    try {
+      const mail = openMail(secret, sealedMail, item.eventId);
+      verifyStatus(secret, mail, item.status, sealedStatus);
+      if (
+        mail.sender !== item.sender ||
+        mail.recipient !== item.recipient ||
+        mail.contextId !== item.contextId ||
+        mail.taskRef !== item.taskRef ||
+        mail.parentEventId !== item.parentEventId
+      )
+        throw new Error();
+      return {
+        ...item,
+        ...mailText(mail),
+        owner: mail.action === "assign" ? mail.sender : null,
+        assignee: mail.action === "assign" ? mail.recipient : null,
+      };
+    } catch {
+      // One malicious or corrupt event must not starve later pages or trigger a trusted notice.
+      return {
+        cursor: item.cursor,
+        eventId: item.eventId,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        sender: item.sender,
+        recipient: item.recipient,
+        contextId: null,
+        parentEventId: null,
+        taskRef: null,
+        kind: "unavailable",
+        text: "Unable to verify or decrypt. Check the original profile key.",
+        artifactRefs: [],
+        acknowledgedAt: null,
+        resolvedAt: null,
+        status: item.status,
+        protection: "unavailable",
+        notify: false,
+      };
+    }
+  });
+  return { ...page, changes };
+}
+
+export function openInboxRow(secret: Uint8Array, item: Record<string, unknown>): Record<string, unknown> {
+  if (
+    !item.sealedMail &&
+    !item.sealedStatus &&
+    item.protection !== "end_to_end" &&
+    !/^ctx_[0-9a-f]{64}$/.test(String(item.contextId))
+  )
+    return { ...item, protection: "server_readable" };
+  const mail = openMail(secret, item.sealedMail, String(item.messageEventId));
+  verifyStatus(secret, mail, item.status, item.sealedStatus);
+  if (
+    mail.recipient !== nip19.npubEncode(getPublicKey(secret)) ||
+    mail.sender !== item.senderNpub ||
+    mail.recipient !== item.recipientNpub ||
+    mail.contextId !== item.contextId ||
+    mail.taskRef !== item.taskRef
+  )
+    throw new Error("Encrypted inbox metadata does not match the signed message");
+  const { text, kind, artifactRefs, details, protection } = mailText(mail);
+  const { sealedMail, sealedStatus, ...row } = item;
+  return {
+    ...row,
+    plaintext: text,
+    protection,
+    details,
+    inboxEvent: { eventType: kind, summary: text, artifactRefs },
+  };
+}

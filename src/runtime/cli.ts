@@ -163,7 +163,7 @@ const generalHelpLines = (): string[] => [
 		"crosshead messages send|assign --to <profile-name|npub> --text <text> [--request-id <id>] [--profile <name>]",
 		"crosshead messages reply --parent <message-event-id> --text <text> [--request-id <id>] [--profile <name>]",
 		"crosshead messages state [--home <path>] [--profile <name>] [--statuses <csv>] [--priorities <csv>] [--context-id <id>] [--message-type <chat|inbox_event>] [--unread-only true|false] [--include-terminal true|false] [--limit <n>] [--json|--debug]",
-		"crosshead messages replay (--inbox-id <id>|--message-event-id <id>) [--home <path>] [--profile <name>] [--note <text>] [--json|--debug]",
+		"crosshead messages replay (--inbox-id <id>|--message-event-id <id>) [--home <path>] [--profile <name>] [--json|--debug]",
 		"crosshead messages ack (--inbox-id <id>|--message-event-id <id>) [--home <path>] [--profile <name>] [--actor-runtime-host <host>] [--note <text>] [--json|--debug]",
 		"crosshead messages resolve (--inbox-id <id>|--message-event-id <id>) --resolution <completed|failed|rejected> [--home <path>] [--profile <name>] [--actor-runtime-host <host>] [--result-summary <text>] [--failure-code <code>] [--retryable true|false] [--reason <text>] [--note <text>] [--json|--debug]",
 		"crosshead public schema [--home <path>] [--profile <name>] [--json]",

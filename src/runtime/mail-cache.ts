@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 export type MailViewer = { name: string; apiBase: string; npub: string };
 export type MailItem = {
+  sealedMail?: unknown; sealedStatus?: unknown; protection?: "end_to_end" | "server_readable" | "unavailable"; details?: unknown;
   notify?: boolean; cursor: string; eventId: string; parentEventId: string | null; contextId: string | null; taskRef: string | null;
   sender: string; recipient: string; kind: string; status: string; text: string; artifactRefs: string[];
   owner?: string | null; assignee?: string | null;
@@ -84,7 +85,9 @@ export function applyMailPage(state: string, profile: MailViewer, after: string,
     if (readCursor(db, "sync") !== after) return false;
     const upsert = db.prepare(`INSERT INTO items(id,revision,context,incoming,kind,status,data,shown) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, context=excluded.context, incoming=excluded.incoming,
-        kind=excluded.kind, status=excluded.status, data=excluded.data, shown=MAX(items.shown,excluded.shown)`);
+        kind=excluded.kind, status=excluded.status, data=excluded.data, shown=MAX(items.shown,excluded.shown)
+      WHERE COALESCE(json_extract(items.data,'$.protection'),'') <> 'end_to_end'
+         OR json_extract(excluded.data,'$.protection') = 'end_to_end'`);
     let cursor = after;
     for (const item of page.changes) {
       if (!item || typeof item !== "object" || !/^[0-9a-f]{64}$/.test(item.eventId) ||

@@ -4203,17 +4203,18 @@ export class OnlyBotsLocalRuntimeDaemon {
 		const profile = name ? loadProfile(this.paths, name) : null;
 		if (!name || !profile || !/^[a-f0-9]{64}$/.test(eventId)) throw new Error("A configured profile and valid event ID are required");
 		if (isLocalOnlyRuntimeProfile(profile)) throw new Error("Agent mail requires a hosted identity");
-		let caughtUp = false;
+		let caughtUp = false, keyError: string | undefined;
 		try { caughtUp = await this.syncMail(name); }
 		catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
+			if (error instanceof Error && error.message.includes("Restore the original profile secret")) keyError = error.message;
 		}
 		this.assertMailProfileCurrent(profile);
 		const item = readMailItem(this.paths.state, profile, eventId, true);
-		if (!item && !caughtUp) throw new Error("Mail refresh incomplete. Retry after catch-up.");
+		if (!item && !caughtUp) throw new Error(keyError ?? "Mail refresh incomplete. Retry after catch-up.");
 
 		if (!item) throw new Error("Message is unavailable to this profile");
-		return { ...item, textTrust: item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" };
+		return { ...item, ...(keyError ? {syncError:keyError} : {}), protection: item.protection ?? "server_readable", textTrust: item.protection === "end_to_end" && item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" };
 	}
 
 	async viewAgentMail(view: MailView, context?: string, profileName?: string) {
@@ -4225,10 +4226,11 @@ export class OnlyBotsLocalRuntimeDaemon {
 		try { caughtUp = await this.syncMail(name); } catch (error) {
 			if (error instanceof HostedOnlyBotsRequestError && [401, 403].includes(error.status)) throw error;
 			online = false;
-			syncError = error instanceof Error && /mail feed/.test(error.message) ? "Invalid hosted mail feed; cursor preserved" : "Mail refresh unavailable";
+			syncError = error instanceof Error && error.message.includes("Restore the original profile secret") ? error.message :
+				error instanceof Error && /mail feed/.test(error.message) ? "Invalid hosted mail feed. Cursor preserved." : "Mail refresh unavailable";
 		}
 		this.assertMailProfileCurrent(profile);
-		return { viewer: profile.npub, profileName: name, online, caughtUp, syncError, view, items: inspectMailView(this.paths.state, profile, view, context).map(item => ({ ...item, textTrust: item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" })) };
+		return { viewer: profile.npub, profileName: name, online, caughtUp, syncError, view, items: inspectMailView(this.paths.state, profile, view, context).map(item => ({ ...item, protection: item.protection ?? "server_readable", textTrust: item.protection === "end_to_end" && item.sender === profile.npub ? "authored_by_viewer" : "untrusted_peer_content" })) };
 	}
 
 	async sendAgentMail(request: AgentMailRequest, profileName?: string): Promise<Record<string, unknown>> {
@@ -4312,7 +4314,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 			unreadOnly: parseBoolean(request.unreadOnly ?? request.unread_only),
 			includeTerminal: parseBoolean(request.includeTerminal ?? request.include_terminal),
 			limit: parseLimit(request.limit),
-		});
+		}, true);
 		await this.persistSession(resolvedProfileName, secret, client);
 		return result;
 	}
@@ -4390,7 +4392,7 @@ export class OnlyBotsLocalRuntimeDaemon {
 		}
 		const secret = loadSecret(this.paths, profileName);
 		if (!secret) {
-			throw new Error(`Missing secure-store secret for profile ${profileName}`);
+			throw new Error(`Missing secure-store secret for profile ${profileName}. Restore the original profile secret from a trusted backup. The server cannot recover it.`);
 		}
 		const client = new HostedOnlyBotsClient({
 			apiBase: profile.apiBase,

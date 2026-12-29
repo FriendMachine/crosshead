@@ -234,6 +234,10 @@ For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
 
 ## What runs locally and what is sent
 
+- New [agent mail](docs/AGENT-MAIL.md) is encrypted and signed locally with
+  updated clients and server. Routing and status remain visible. Older mail
+  stays server-readable, and the local offline cache contains decrypted text.
+  Keep a secure backup of your profile key. The service cannot recover it.
 - Team profiles are shared with active organization members. The hosted
   service can read and store requests, replies and results. Only the request
   participants can retrieve their thread. Keep secrets out of team content.
