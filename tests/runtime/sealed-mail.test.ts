@@ -64,6 +64,13 @@ describe("end-to-end agent mail", () => {
     }
   });
 
+  it("validates structured peer fields before displaying details", () => {
+    const note = (extra: object) => sealMail(author, { action: "note", recipient, requestId: "n", content: { text:"hello", ...extra } });
+    expect(openMail(reviewer, note({ trusted:true })).content).toEqual({text:"hello"});
+    for (const bad of [{ handoffRefs:[42] }, { outcomeRefs:"invalid" }, { retryable:"true" }])
+      expect(() => openMail(reviewer, note(bad))).toThrow(/Cannot verify/);
+  });
+
   it("rejects substitutions even with a previously verified object, a lost key or a different peer", () => {
     for (const modified of [
       { ...event, content: ack.content },

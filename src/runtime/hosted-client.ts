@@ -1114,26 +1114,36 @@ export class HostedOnlyBotsClient {
     return openMailPage(this.privateKey, response.data);
   }
 
-  private async mailParent(body: Record<string, unknown>): Promise<OpenMail> {
+  private async lookupMail(body: Record<string, unknown>) {
     const eventId = body.messageEventId ?? body.message_event_id;
     const inboxId = body.inboxId ?? body.inbox_id;
     if (typeof eventId !== "string" && typeof inboxId !== "string") throw new Error("Missing parent message ID");
-    if (eventId !== undefined && (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId)))
+    if (eventId != null && (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId)))
       throw new Error("Invalid encrypted message event ID");
-    if (inboxId !== undefined && (typeof inboxId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(inboxId)))
+    if (inboxId != null && (typeof inboxId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(inboxId)))
       throw new Error("Invalid encrypted inbox ID");
     const query = typeof eventId === "string" ? "event_id=" + eventId : "inbox_id=" + encodeURIComponent(String(inboxId));
-    const {data} = await this.request<{sealedMail:unknown}>("/messages/mail/parent?" + query, {auth:true});
+    const {data} = await this.request<{sealedMail:unknown;readable?:string;inboxId?:string;messageEventId?:string}>("/messages/mail/parent?" + query, {auth:true});
+    if (!data.sealedMail && ((eventId != null && data.messageEventId !== eventId) || (inboxId != null && data.inboxId !== inboxId)))
+      throw new Error("Wrong server-readable inbox item");
+    return {data, eventId, inboxId};
+  }
+
+  private async mailParent(body: Record<string, unknown>): Promise<OpenMail> {
+    const {data, eventId, inboxId} = await this.lookupMail(body);
+    if (data.readable === "team") throw new Error("Use the team commands to manage service requests");
+    if (data.readable === "collaboration")
+      throw new Error("This collaboration item is server-readable. Use --allow-server-readable only to explicitly share a readable response.");
     if (!data.sealedMail) throw new Error("Legacy server-readable mail is read-only. Start a new conversation with a verified npub.");
-    const parent = openMail(this.privateKey, data.sealedMail, eventId as string | undefined);
-    if (inboxId !== undefined && (typeof inboxId !== "string" ||
+    const parent = openMail(this.privateKey, data.sealedMail, typeof eventId === "string" ? eventId : undefined);
+    if (inboxId != null && (typeof inboxId !== "string" ||
         inboxId.replaceAll("-", "") !== parent.event.id.slice(0,32))) throw new Error("Wrong encrypted inbox item");
     return parent;
   }
 
   async sendAgentMail(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    const parent = body.parent_event_id === undefined ? undefined : await this.mailParent({messageEventId:body.parent_event_id});
+    const parent = body.parent_event_id == null ? undefined : await this.mailParent({messageEventId:body.parent_event_id});
     const action = body.mail_action;
     if (action !== "note" && action !== "assign" && action !== "reply") throw new Error("Invalid mail action");
     if (typeof body.request_id !== "string" || typeof body.plaintext !== "string") throw new Error("Missing request ID or text");
@@ -1351,6 +1361,17 @@ export class HostedOnlyBotsClient {
     const action = endpoint === "ack" ? "ack" : body.resolution ?? body.status ?? body.outcome;
     if (action !== "ack" && action !== "completed" && action !== "failed" && action !== "rejected")
       throw new Error("Invalid mail resolution");
+    if (body.allowServerReadable === true) {
+      // Never negotiate a downgrade. The operator must explicitly select the
+      // separate collaboration API, and its locator must identify a readable item.
+      const {data} = await this.lookupMail(body);
+      if (data.sealedMail || data.readable !== "collaboration")
+        throw new Error("Only server-readable collaboration events support this option. Use team commands for service requests.");
+      const {allowServerReadable, ...fields} = body;
+      return (await this.request<Record<string, unknown>>("/messages/inbox/" + endpoint, {
+        method:"POST", auth:true, body:fields,
+      })).data;
+    }
     const parent = await this.mailParent(body);
     const sealed = sealMail(this.privateKey, {action, parent, content:outcomeContent(action, body),
       requestId:endpoint + "_" + parent.event.id});

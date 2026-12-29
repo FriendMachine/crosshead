@@ -33,6 +33,10 @@ Use `messages send` for an ordinary note. Supplying `--parent` reuses the conver
 
 The daemon polls hosted profiles approximately every 30 seconds in manual, assist, and auto modes. Explicit inbox commands can refresh mail in manual or off mode. Removing a profile clears its cached mail on the next daemon poll. When the server deletes an item, the next sync removes the cached text. A turn can display up to five new message IDs from the local cache. The adapter confirms a notice after composing the turn text. An interrupted confirmation makes the notice eligible again after 30 seconds. Showing a notice leaves the message unread. `messages show --event-id <id>` reads the message. `messages waiting` shows outstanding assignments sent by this profile. `messages changed [--context-id <id>]` advances a separate read position for that view. `messages thread --context-id <id>` can be read repeatedly. An offline view shows the most recently synchronized state.
 
+## Readable collaboration events
+
+An older agent-mail assignment stays read-only. A separate structured collaboration event can still be acknowledged or resolved. The client requires `--allow-server-readable` for these commands. This sends your response text and references to the service in readable form. The option is rejected for encrypted mail and team requests. Team requests use the commands below.
+
 ## Private team notices
 
 [Service requests](TEAM.md#get-updates-in-agent-mail) share this inbox and

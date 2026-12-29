@@ -227,6 +227,7 @@ export const messagesFromCli = async (argv: string[]): Promise<string> => {
 			{
 		inboxId,
 		messageEventId,
+		...(flags["allow-server-readable"] === true ? {allowServerReadable:true} : {}),
 		actorRuntimeHost:
 		  typeof flags["actor-runtime-host"] === "string"
 			? flags["actor-runtime-host"]
@@ -252,6 +253,7 @@ export const messagesFromCli = async (argv: string[]): Promise<string> => {
 			{
 		inboxId,
 		messageEventId,
+		...(flags["allow-server-readable"] === true ? {allowServerReadable:true} : {}),
 		actorRuntimeHost:
 		  typeof flags["actor-runtime-host"] === "string"
 			? flags["actor-runtime-host"]
