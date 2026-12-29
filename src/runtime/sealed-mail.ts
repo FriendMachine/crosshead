@@ -110,9 +110,11 @@ export function sealMail(
     throw new Error("A verified parent message is required");
   if (
     !["note", "assign", "reply"].includes(action) &&
-    (parent?.action !== "assign" || parent.recipient !== sender)
+    (!parent || parent.recipient !== sender || (action !== "ack" && parent.action !== "assign"))
   )
-    throw new Error("Only the assignee can respond to this assignment");
+    throw new Error("Only the recipient can acknowledge mail or resolve an assignment");
+  if (action === "ack" && parent?.action !== "assign" && content.note)
+    throw new Error("To include a note, send an encrypted reply instead of marking this message read.");
   const peer = publicKey(recipient);
   // Retry identifiers must survive restarts without making short text or human request IDs guessable.
   // NIP-44 always generates a fresh nonce, even when the command is retried.
@@ -125,7 +127,17 @@ export function sealMail(
   const task = action === "assign" ? "task:" + request : (parent?.taskRef ?? "");
   const route = [peer, PROTOCOL, action, context, task, parent?.event.id ?? "", request];
   route.push(token("binding", [route, content]));
-  const plaintext = JSON.stringify({ pubkey, route, content });
+  // Keep the retry binding over the complete logical outcome, but store its text only once.
+  const packed = { ...content };
+  if (action === "completed" && packed.resultSummary === packed.text) delete packed.resultSummary;
+  if ((action === "failed" || action === "rejected") && packed.reason === packed.text) delete packed.reason;
+  if (action === "ack" && packed.note === packed.text && packed.note !== "Acknowledged") delete packed.note;
+  // JSON escaping alone can expand a valid 8 KiB message beyond the wire limit.
+  const encoded = Buffer.from(packed.text, "utf8").toString("base64");
+  const wire = Buffer.byteLength(JSON.stringify(packed.text)) > encoded.length + 32
+    ? { ...packed, text: undefined, textBase64: encoded }
+    : packed;
+  const plaintext = JSON.stringify({ pubkey, route, content: wire });
   if (Buffer.byteLength(plaintext) > 16384) throw new Error("Mail and associated references exceed 16 KiB");
   return finalizeEvent(
     {
@@ -198,7 +210,17 @@ export function openMail(secret: Uint8Array, raw: unknown, expectedId?: string):
     const peer = self === recipient ? event.pubkey : recipient;
     const data = JSON.parse(nip44.v2.decrypt(event.content, nip44.getConversationKey(secret, peer)));
     if (data.pubkey !== event.pubkey || JSON.stringify(data.route) !== JSON.stringify(route)) throw new Error();
+    if (data.content.textBase64 !== undefined) {
+      if (data.content.text !== undefined || typeof data.content.textBase64 !== "string") throw new Error();
+      const text = Buffer.from(data.content.textBase64, "base64").toString("utf8");
+      if (Buffer.from(text).toString("base64") !== data.content.textBase64) throw new Error();
+      data.content.text = text;
+      delete data.content.textBase64;
+    }
     payloadText(data.content.text);
+    if (action === "completed") data.content.resultSummary = data.content.text;
+    if (action === "failed" || action === "rejected") data.content.reason = data.content.text;
+    if (action === "ack" && data.content.text !== "Acknowledged") data.content.note = data.content.text;
     references(data.content.artifactRefs);
     references(data.content.deliveredArtifactRefs);
     return {
@@ -241,7 +263,8 @@ function mailText(message: OpenMail) {
 
 function verifyStatus(secret: Uint8Array, mail: OpenMail, status: unknown, proof: unknown) {
   if (status === "unread" && proof == null) return null;
-  if (mail.action !== "assign" || !proof) throw new Error("Missing signed status");
+  if (!proof || (mail.action !== "assign" && status !== "acknowledged"))
+    throw new Error("Missing or unexpected signed status");
   const response = openMail(secret, proof);
   const expected = response.action === "ack" ? "acknowledged" : response.action;
   if (
