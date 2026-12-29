@@ -54,6 +54,16 @@ describe("end-to-end agent mail", () => {
     expect(() => send("🚀".repeat(2049))).toThrow(/8192/);
   });
 
+  it.each(["completed", "failed", "rejected", "ack"] as const)("round-trips full-length %s text once", (action) => {
+    for (const text of ["a".repeat(8192), '"\n'.repeat(4096)]) {
+      const body = action === "completed" ? { resultSummary: text } :
+        action === "ack" ? { note: text } : { reason: text, failureCode: "error", retryable: false };
+      const content = outcomeContent(action, body);
+      const response = sealMail(reviewer, { action, parent, requestId: "long", content });
+      expect(openMail(author, response).content).toEqual(content);
+    }
+  });
+
   it("rejects substitutions even with a previously verified object, a lost key or a different peer", () => {
     for (const modified of [
       { ...event, content: ack.content },

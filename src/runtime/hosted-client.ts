@@ -1363,7 +1363,8 @@ export class HostedOnlyBotsClient {
         item.status !== (action === "ack" ? "acknowledged" : action) || item.returnPathLastEventId !== receipt.event.id ||
         receipt.sender !== this.config.npub ||
         JSON.stringify(receipt.event.tags) !== JSON.stringify(sealed.tags)) throw new Error("Invalid encrypted response receipt");
-    return {...data, item, return_path:{attempted:true, delivered:true, event_id:receipt.event.id, error:null}};
+    const sent = parent.action === "assign";
+    return {...data, item, return_path:{attempted:sent, delivered:sent, event_id:sent ? receipt.event.id : null, error:null}};
   }
 
   async acknowledgeInboxItem(body: Record<string, unknown>): Promise<Record<string, unknown>> {
