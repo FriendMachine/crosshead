@@ -292,7 +292,8 @@ For an ordinary conversation use [agent mail](docs/AGENT-MAIL.md).
   changes. After a session's first prompt, a checkpoint that shares no words
   with the prompt is shown only as a one-line pointer with the command that
   reads it.
-- `crosshead decide` previews a signed project decision with its rationale, rejected alternative, scope and evidence. [Review and revisit decisions](docs/decisions.md) to preserve a reason across checkpoint turnover.
+- Review an agent’s `crosshead decide` preview, then run `crosshead decide approve` in the same project to save the choice and its rationale. If several previews overlap, use the ID shown in the preview. Proposals also need an explicit `--origin user` or `--origin observation`.
+- Run `crosshead decide export` to write saved decisions and their history to `DECISIONS.md`. Review the file before sharing. [Approval, export and revisiting decisions](docs/decisions.md)
 - `crosshead remember "<fact>"` saves one explicit fact for the current project; new sessions in
   any host there that use the same runtime home and profile receive it, and `crosshead memory hot`
   shows it. Inside a Claude Code or Codex session that Crosshead manages, it saves through that
