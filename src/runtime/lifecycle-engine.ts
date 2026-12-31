@@ -50,7 +50,7 @@ import {
   automaticWarmCommitDecision,
 } from "./continuity-policy";
 import type { ContinuityGovernorMemoryScope, ContinuityGovernorState } from "./continuity-governor";
-import { appendPrivateFileLine, isSessionWriteStale, writeJsonFile as writeDurableJsonFile } from "./runtime-persistence";
+import { appendPrivateFileLine, isSessionWriteStale, tailFileLines, writeJsonFile as writeDurableJsonFile } from "./runtime-persistence";
 
 export type RuntimeLifecycleMemoryMode = "off" | "manual" | "assist" | "auto";
 
@@ -454,13 +454,7 @@ const appendJsonLine = (filePath: string, value: unknown): void => {
 };
 
 const readJsonLines = <T>(filePath: string, lines: number): T[] => {
-  if (!existsSync(filePath)) {
-    return [];
-  }
-  return readFileSync(filePath, "utf8")
-    .split("\n")
-    .filter((entry) => entry.trim().length > 0)
-    .slice(-Math.max(1, lines))
+  return tailFileLines(filePath, lines, true)
     .map((entry) => JSON.parse(entry) as T);
 };
 

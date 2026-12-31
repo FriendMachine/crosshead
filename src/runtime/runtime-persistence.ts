@@ -7,12 +7,14 @@ import {
 	closeSync,
 	constants,
 	existsSync,
+	fstatSync,
 	fsyncSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -580,14 +582,56 @@ export const writeRuntimeLog = (paths: RuntimePaths, event: string, payload: Rec
 	appendPrivateFileLine(logFile(paths), safeJson({ timestamp: nowIso(), event, payload }));
 };
 
-export const tailFileLines = (filePath: string, lines: number): string[] => {
-	if (!existsSync(filePath)) {
-		return [];
+// Logs grow independently of hot-memory retention. Seek backwards so status and
+// hooks never load the whole history. The byte cap also bounds a single oversized
+// record; a record crossing that boundary is omitted, never returned in pieces.
+export const tailFileLines = (filePath: string, lines: number, skipWhitespaceOnly = false): string[] => {
+	const limit = Number.isFinite(lines) ? Math.max(1, Math.trunc(lines)) : 50;
+	const maxBytes = 8 * 1024 * 1024;
+	const chunkBytes = 64 * 1024;
+	let descriptor: number;
+	try { descriptor = openSync(filePath, "r"); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
 	}
-	return readFileSync(filePath, "utf8")
-		.split("\n")
-		.filter((entry) => entry.length > 0)
-		.slice(-Math.max(1, lines));
+	try {
+		let position = fstatSync(descriptor).size;
+		let remaining = maxBytes;
+		let fragments: Buffer[] = [];
+		const result: string[] = [];
+		const finishLine = () => {
+			const line = Buffer.concat(fragments.reverse()).toString("utf8");
+			fragments = [];
+			if (skipWhitespaceOnly ? line.trim().length > 0 : line.length > 0) result.push(line);
+		};
+		while (position > 0 && remaining > 0) {
+			const length = Math.min(chunkBytes, position, remaining);
+			position -= length;
+			remaining -= length;
+			const buffer = Buffer.allocUnsafe(length);
+			let filled = 0;
+			while (filled < length) {
+				const count = readSync(descriptor, buffer, filled, length - filled, position + filled);
+				// A concurrent truncation invalidates the captured end offset.
+				if (count === 0) return [];
+				filled += count;
+			}
+			let end = length;
+			for (let i = length - 1; i >= 0; i--) {
+				if (buffer[i] !== 10) continue;
+				fragments.push(buffer.subarray(i + 1, end));
+				finishLine();
+				if (result.length >= limit) return result.reverse();
+				end = i;
+			}
+			fragments.push(buffer.subarray(0, end));
+		}
+		if (position === 0) finishLine();
+		return result.reverse();
+	} finally {
+		closeSync(descriptor);
+	}
 };
 
 export const readJsonLines = <T>(filePath: string, lines: number): T[] =>
