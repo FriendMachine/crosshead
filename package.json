@@ -31,18 +31,18 @@
     "release:verify": "node scripts/verify-release.mjs"
   },
   "dependencies": {
-    "@noble/curves": "^1.9.7",
-    "nostr-tools": "^2.25.5",
+    "@noble/curves": "^1.9.8",
+    "nostr-tools": "^2.27.0",
     "semver": "7.8.6",
-    "sigstore": "5.0.1",
+    "sigstore": "5.0.3",
     "snappyjs": "0.7.0",
-    "tar": "^8.1.6"
+    "tar": "^8.2.3"
   },
   "devDependencies": {
-    "@types/node": "^22.20.2",
+    "@types/node": "^22.20.8",
     "@types/semver": "7.8.0",
     "@types/snappyjs": "0.7.1",
-    "ajv": "^8.18.0",
+    "ajv": "^8.21.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
   },
