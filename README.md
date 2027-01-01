@@ -438,10 +438,35 @@ console sync opt-in below. It works with Crosshead memory mode off, provided the
 are still installed. Turning counting off preserves the usage already recorded.
 Re-enabling starts counting with a new connected turn.
 
-Totals cover token records available to the installed Claude Code and Codex
-hooks. Runs without hooks, interrupted turns without a completion callback, and
-usage the host omits can be missing. Local reports measure tokens and do not estimate
-your bill.
+A Pi host can pass a `tokenUsage` receipt to `PiEmbeddedRuntime.completeTurn`
+or return one from its executor. Use the actual provider counters for each
+completed call. Give each row a stable response ID unique to the profile and
+host. Retries of the same ID count once. The counter includes only work that
+began after counting was enabled. Both timestamps are UTC epoch milliseconds.
+
+```ts
+await pi.completeTurn({
+  turnId, summary,
+  tokenUsage: {
+    started, finished,
+    rows: [{ id: responseId, model, usage: {
+      inputTokens, cachedInputTokens, cacheWriteInputTokens,
+      outputTokens, reasoningOutputTokens,
+    }}],
+  },
+})
+```
+
+Input includes cache reads and writes. Output includes reasoning. Count each
+token once. A memory checkpoint without a receipt adds no tokens. Background
+jobs do not add finished human requests. Only daily totals by harness and model
+are eligible for console sync. The server must accept Pi rows before a profile
+with Pi usage can sync. An older server can reject the whole snapshot.
+
+Hosts running ephemeral Claude Code or Codex calls without transcript hooks
+can use `recordTokenUsageReceipt` from `runtime/token-usage`. Supply the same
+receipt fields plus `paths`, `profileName`, `workspace` and `host`. Choose one
+source for each call to avoid counting a CLI summary and its underlying messages.
 
 ### See usage in the console
 

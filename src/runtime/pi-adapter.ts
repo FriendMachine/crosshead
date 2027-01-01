@@ -15,7 +15,8 @@ import {
 import { nowIso, parseArgs, writeManagedFile } from "./adapter-utils";
 import { ARCHIVE_RECALL_BUDGET } from "./archive-recall";
 import { appendVerifiedArchiveContext, buildRuntimeStartupFreshness, renderRuntimeStartupContext } from "./startup-context";
-import { loadProfile } from "./runtime-persistence";
+import { loadProfile, resolveRuntimePaths } from "./runtime-persistence";
+import { recordTokenUsageReceipt, type TokenUsageReceipt } from "./token-usage";
 
 export const ONLYBOTS_PI_ADAPTER_VERSION = "0.3.0";
 export const PI_GOVERNED_SYNTHETIC_REPOSITORY_MANIFEST_PROFILE =
@@ -82,6 +83,7 @@ export type PiEmbeddedExecutorRequest = PiEmbeddedTurnPrepareResult & {
 
 export type PiEmbeddedExecutorResult = {
   output: string;
+  tokenUsage?: TokenUsageReceipt;
   transcript?: Array<{
     role: "user" | "assistant" | "system" | "tool";
     content: string;
@@ -470,6 +472,7 @@ export class PiEmbeddedRuntime {
 
   async completeTurn(input: {
     turnId: string;
+    tokenUsage?: TokenUsageReceipt;
     packId?: string | null;
     goal?: string;
     summary: string;
@@ -502,6 +505,17 @@ export class PiEmbeddedRuntime {
         adapterVersion: this.config.adapterVersion,
       },
     });
+    if (input.tokenUsage) {
+      await recordTokenUsageReceipt({
+        paths: resolveRuntimePaths(this.config.runtimeHome),
+        profileName: this.config.profileName,
+        host: "pi",
+        workspace: this.workspaceId,
+        started: input.tokenUsage.started,
+        finished: input.tokenUsage.finished,
+        rows: input.tokenUsage.rows,
+      });
+    }
   }
 
   async sessionEnded(input: {
@@ -628,6 +642,7 @@ export class PiEmbeddedRuntime {
         packId: prepared.packId,
         goal: input.prompt,
         summary: output,
+        tokenUsage: result.tokenUsage,
         transcript:
           result.transcript ??
           [

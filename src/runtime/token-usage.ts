@@ -12,7 +12,7 @@ import { scanUsageSource, usageKey, usageSources, type TokenCounts, type UsageCu
 
 type ProfileIdentity = Pick<RuntimeProfile, "name" | "npub">;
 export type UsageTotals = TokenCounts & { totalTokens: number };
-export type UsageGroup = UsageTotals & { harness: UsageHost; model: string; subagent: boolean };
+export type UsageGroup = UsageTotals & { harness: UsageSnapshot["rows"][number]["harness"]; model: string; subagent: boolean };
 
 const schema = `
 	CREATE TABLE IF NOT EXISTS usage_policy (
@@ -224,6 +224,69 @@ export const recordTokenUsageHook = async (input: CaptureInput): Promise<void> =
 	}
 };
 
+/** Final counters from a trusted host. Times are UTC epoch milliseconds. IDs must be stable across retries. */
+export type TokenUsageReceipt = {
+	started: number;
+	finished: number;
+	rows: { id: string; model: string; usage: TokenCounts }[];
+};
+
+type ReceiptInput = TokenUsageReceipt & {
+	paths: RuntimePaths;
+	profileName: string;
+	workspace: string;
+	host: UsageSnapshot["rows"][number]["harness"];
+};
+
+const validUsage = (u: TokenCounts): boolean => {
+	const { inputTokens, outputTokens, cachedInputTokens, cacheWriteInputTokens, reasoningOutputTokens } = u;
+	return [inputTokens, outputTokens, cachedInputTokens, cacheWriteInputTokens, reasoningOutputTokens]
+		.every(n => Number.isSafeInteger(n) && n >= 0) &&
+		Number.isSafeInteger(inputTokens + outputTokens) && inputTokens + outputTokens > 0 &&
+		cachedInputTokens + cacheWriteInputTokens <= inputTokens && reasoningOutputTokens <= outputTokens;
+};
+
+/** Count a completed call without a transcript. Never infer human requests from background work. */
+export const recordTokenUsageReceipt = async (input: ReceiptInput): Promise<boolean> => {
+	try {
+		const { paths, profileName, host, workspace, started, finished, rows } = input;
+		if (!["pi", "claude-code", "codex"].includes(host) || !Number.isSafeInteger(started) ||
+			!Number.isSafeInteger(finished) || started > finished || finished > Date.now() ||
+			!Array.isArray(rows) || !rows.length || rows.length > 100) return false;
+
+		const ids = new Set<string>();
+		for (const { id, model, usage } of rows) {
+			if (typeof id !== "string" || !id || id.length > 256 || ids.has(id) ||
+				typeof model !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:\/+-]{0,127}$/.test(model) ||
+				!validUsage(usage)) return false;
+			ids.add(id);
+		}
+
+		const profile = loadProfile(paths, profileName);
+		if (!isRuntimeProfileForBinding(profile, profileName)) return false;
+		const db = await openUsage(paths, profile, "write");
+		if (!db) return false;
+		try {
+			return transaction(db, "BEGIN IMMEDIATE", () => {
+				const since = enabledAt(db);
+				if (since === null || started < since) return false;
+				const save = db.prepare("INSERT INTO usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING");
+				const key = usageKey(workspace);
+				for (const { id, model, usage } of rows) {
+					save.run(usageKey(host, id), finished, host, model, key, 0, usage.inputTokens, usage.cachedInputTokens,
+						usage.cacheWriteInputTokens, usage.outputTokens, usage.reasoningOutputTokens);
+				}
+				return true;
+			});
+		} finally {
+			db.close();
+		}
+	} catch {
+		// A failed usage write cannot change the result of the host's turn.
+		return false;
+	}
+};
+
 const zeroTotals = (): UsageTotals => ({
 	inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0,
 });
@@ -243,7 +306,7 @@ const periodTotals = (groups: UsageGroup[]): UsageTotals => {
 
 const usageGroups = (query: StatementSync, from: number, through: number): UsageGroup[] =>
 	query.all(from, through).map((row) => ({
-		harness: row.harness as UsageHost,
+		harness: row.harness as UsageGroup["harness"],
 		model: row.model as string,
 		subagent: row.subagent === 1,
 		inputTokens: row.input as number,
