@@ -4,7 +4,7 @@ export type UsageSnapshot = {
 	revision: number;
 	rows: {
 		day: string;
-		harness: "claude-code" | "codex";
+		harness: "claude-code" | "codex" | "pi";
 		model: string;
 		inputTokens: number;
 		cachedInputTokens: number;
