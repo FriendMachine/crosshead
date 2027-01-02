@@ -6,6 +6,11 @@ remains for existing scripts), the local daemon, the Claude Code, Codex, Pi, Her
 adapters, and their lifecycle hooks. The hosted service at
 [crosshead.sh](https://crosshead.sh) is a separate codebase.
 
+[Verify memory in a fresh session](https://crosshead.sh/getting-started#verify)
+or [review the interrupted-session benchmark](https://crosshead.sh/benchmark/methods).
+For an autonomous worker, [start without a coding host](https://crosshead.sh/getting-started#autonomous-agents)
+and [exchange tasks and replies](https://crosshead.sh/docs/handoffs#agent-mail).
+
 This client source is licensed under the
 [Apache License 2.0](LICENSE). The separately operated hosted service is not
 part of this repository or that license. The Crosshead name and brand assets
